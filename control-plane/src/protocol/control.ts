@@ -505,7 +505,16 @@ export const RunnerToAgentVariants = [
 export const RunnerToAgent = z.discriminatedUnion("type", RunnerToAgentVariants);
 export type RunnerToAgent = z.output<typeof RunnerToAgent>;
 
-export const TurnInput = z.object({ kind: TurnInputKind, text: z.string() });
+export const TurnInput = z.object({
+  kind: TurnInputKind,
+  text: z.string(),
+  /**
+   * The files of the inbox messages the turn carries (a message that arrived between turns, mirrored ones the model
+   * never saw, or the turn a recovery continues), as `InboxMessage.files`: put in the sandbox before the turn starts.
+   * Sent only to a runner whose hello had `files` (`text` has a line for each either way); absent when none.
+   */
+  files: z.array(FileDelivery).optional(),
+});
 export type TurnInput = z.output<typeof TurnInput>;
 
 export const InboxMessage = z.object({

@@ -42,6 +42,10 @@ import {
   spawnRefusal,
 } from "../lib/lifetimes";
 import { signBlobUrl } from "../lib/tokens";
+import {
+  delivery, displayName, FILE_ID, FILE_URL_TTL_MS, fileKey, FileStore, type ListedFile, mediaType, pickRef, sha256Hex, signBlobUrlSync,
+  type StoredFiles, withFileLines,
+} from "../lib/files";
 import { asNestError, b64ToBytes, clip, compatWorkstream, concatBytes, errorBody, keyedId, NestError, newId } from "../lib/util";
 import type { EgressPolicy } from "../protocol/model";
 import { addColumn, storedEnum } from "../lib/stored";
@@ -52,8 +56,9 @@ import {
 } from "../lib/brain";
 import type { AgentFacts } from "../lib/abandoned";
 import {
-  type AgentCache, type AgentExitReason, type AgentStart, type AgentToRunner, type ApprovalOutcome, handsResolved, type InboxMessage,
-  RunnerToAgent, type SegmentRef, type ToolDef, type ToolOutcome, type ToolRule, type TurnInput,
+  type AgentCache, type AgentExitReason, type AgentStart, type AgentToRunner, type ApprovalOutcome, type FileRef, type FileUploadOutcome, handsResolved,
+  type InboxMessage, MAX_FILE_BYTES, MAX_FILE_CHUNK_BYTES, MAX_INBOX_FILES, RunnerToAgent, type SegmentRef, type ToolDef, type ToolOutcome, type ToolRule,
+  type TurnInput,
 } from "../protocol/control";
 import {
   type AgentEvent, type AgentState, type CliCommand, type CliResult, ErrorCodes, type GenerationRecord, PROTOCOL_VERSION,
@@ -159,6 +164,11 @@ export interface AgentInfo extends AgentSpec, BrainFields {
   received_bytes: number;
   /** Runner process (session `hello.instance_id`); a change starts a new channel lineage. */
   runner_instance: string | null;
+  /**
+   * That runner process's hello had `files`: it puts `files` in the sandbox, so messages and turns sent to it carry
+   * them (signed when sent). Absent: it didn't, or it said hello before this release (each hello sets it again).
+   */
+  runner_files?: boolean;
   /** Claude Code `system/init.capabilities`, from the latest `capabilities` event. */
   capabilities?: string[];
   /** When the transcript was last made durable (a recovery turn says where it ends). */
@@ -220,7 +230,7 @@ interface PreviousReleaseFields {
 }
 
 /** AgentDO's alarm keys (each needs a handler in `alarm()`). */
-type AgentDeadline = PhaseDeadline | "flush" | "activity" | "wake" | "wake_after_exit" | "intent" | "prune" | "end" | "reap" | "registry" | "client_events" | "seg_trash" | "rules" | "timer_notices";
+type AgentDeadline = PhaseDeadline | "flush" | "activity" | "wake" | "wake_after_exit" | "intent" | "prune" | "end" | "reap" | "registry" | "client_events" | "seg_trash" | "rules" | "timer_notices" | "files";
 /**
  * A `sync` ask's window, `ask:<ask id>`: armed only by the previous release's `ask` tool, which left the
  * platform. One it armed still ends its waiting call here (`askWindowLapsed`); dropped next release.
@@ -238,7 +248,7 @@ type TimerDeadline = `${typeof TIMER_DEADLINE}${string}`;
 export type HookPoint =
   | "intent:beforeCommit" | "resolveHands:afterResolve" | "dispatch:beforeWrite" | "sandboxMoved:enter" | "kill:beforeIssue"
   | "hostLost:enter" | "exited:enter" | "start:afterCommit" | "release:afterCommit" | "event:afterApply" | "escalate:afterProgress" | "escalate:afterStatus" | "pump:beforeSend"
-  | "flush:beforePut" | "segTrash:beforeDelete" | "approvalCheck:afterDigest";
+  | "flush:beforePut" | "segTrash:beforeDelete" | "approvalCheck:afterDigest" | "fileUpload:beforePut";
 
 export interface CreateAgent {
   agent: string;
@@ -443,6 +453,7 @@ export class AgentDO extends DurableObject<Env> {
     if (this.timerStore.names().length || this.timerStore.notices().length) void ctx.blockConcurrencyWhile(() => this.rearmTimers());
     this.outbox = new ClientOutbox(this.sql);
     this.traceRing = new TraceRing(this.sql);
+    this.files = new FileStore(this.sql);
     // A trace client's keepalive, answered by the runtime without waking this object. The runner sends only JSON objects, never this.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(TRACE_PING, TRACE_PONG));
   }
@@ -477,6 +488,12 @@ export class AgentDO extends DurableObject<Env> {
   private readonly outbox!: ClientOutbox;
   /** Its live trace's recent events (docs/control-plane/api/#live-trace). */
   private readonly traceRing!: TraceRing;
+  /** Its files in R2 (docs/control-plane/durable-objects/agent/#sandbox-files). */
+  private readonly files!: FileStore;
+  /** Runner uploads being put to R2, by `call` (single-flight: a restarted upload of the same call waits for this one). */
+  private readonly publishing = new Map<string, Promise<FileUploadOutcome>>();
+  /** Runner uploads refused, by `call`: the refusal is answered once, and the rest of that upload's chunks are dropped. */
+  private readonly refusedUploads = new Set<string>();
 
   // ---------------------------------------------------------------------------------------------
   // State
@@ -1357,10 +1374,10 @@ export class AgentDO extends DurableObject<Env> {
    * (404), which every sender already reads as "drop it"; a start or a spawn it
    * would make is refused (409).
    */
-  private refuseEnded(info: AgentInfo, what: "turns" | "messages" | "starts" | "spawns" | "timers"): void {
+  private refuseEnded(info: AgentInfo, what: "turns" | "messages" | "starts" | "spawns" | "timers" | "files"): void {
     if (!info.ended) return;
     const message = `${info.agent} has ended (${info.ended.reason}); it takes no more ${what}`;
-    if (what === "turns" || what === "messages") throw new NestError(ErrorCodes.UNKNOWN_AGENT, message, 404);
+    if (what === "turns" || what === "messages" || what === "files") throw new NestError(ErrorCodes.UNKNOWN_AGENT, message, 404);
     throw new NestError(ErrorCodes.FORBIDDEN, message, 409);
   }
 
@@ -1451,6 +1468,9 @@ export class AgentDO extends DurableObject<Env> {
     const done = this.update((i) => {
       if (i.ended) i.ended.done_ms = Date.now();
     });
+    // Its files go with its end, in the same step (their objects from the `files` deadline).
+    this.files.endAll();
+    this.armFiles();
     // Nothing more will happen to it: its trace says so, and its trace sockets close.
     this.traceEmit({ type: "ended", reason: done.ended!.reason });
     this.closeTraceSockets(1000, "agent ended");
@@ -1555,12 +1575,15 @@ export class AgentDO extends DurableObject<Env> {
       await this.deadlines.set("reap", Math.max(Date.now() + END_RETRY_MS, e.ms + AGENT_RECORD_RETENTION_MS));
       return;
     }
-    let cursor: string | undefined;
-    do {
-      const page = await this.env.BUCKET.list({ prefix: `sessions/${info.agent}/`, limit: 1000, ...(cursor ? { cursor } : {}) });
-      if (page.objects.length) await this.env.BUCKET.delete(page.objects.map((o) => o.key));
-      cursor = page.truncated ? page.cursor : undefined;
-    } while (cursor);
+    // Its files too: their rows went at its end, but an object whose writer died before its row knew it may be left.
+    for (const prefix of [`sessions/${info.agent}/`, `files/${info.agent}/`]) {
+      let cursor: string | undefined;
+      do {
+        const page = await this.env.BUCKET.list({ prefix, limit: 1000, ...(cursor ? { cursor } : {}) });
+        if (page.objects.length) await this.env.BUCKET.delete(page.objects.map((o) => o.key));
+        cursor = page.truncated ? page.cursor : undefined;
+      } while (cursor);
+    }
     if ((this.kvGet<string>("rules_watched") ?? "[]") !== "[]") {
       try {
         await this.catalogStub().watchRules(info.agent, []);
@@ -2237,6 +2260,19 @@ export class AgentDO extends DurableObject<Env> {
       this.send(ws, { type: "approval_checked", request: msg.request, outcome: await this.approvalCheck(ws, msg) });
       return;
     }
+    if (msg.type === "file_upload") {
+      // Not queued: each chunk is handled in one synchronous step (they arrive in order), and only the last awaits R2.
+      let outcome: FileUploadOutcome | null;
+      try {
+        outcome = await this.fileUpload(ws, msg);
+      } catch (e) {
+        console.error("AgentDO: file_upload failed", e);
+        this.files.drop(msg.call);
+        outcome = { status: "error", error: errorBody(ErrorCodes.INTERNAL, "storing the chunk failed; upload again from offset 0", true) };
+      }
+      if (outcome) this.send(ws, { type: "file_uploaded", request: msg.request, outcome });
+      return;
+    }
     // Everything else is processed strictly one at a time, in arrival order.
     const m = msg;
     return this.inbound.run(async () => {
@@ -2507,6 +2543,9 @@ export class AgentDO extends DurableObject<Env> {
     let dropped = false;
     const info = this.update((i) => {
       i.runner_instance = hello.instance_id;
+      // Set at every hello, so what a message is sent with follows the runner process it goes to.
+      if (hello.files) i.runner_files = true;
+      else delete i.runner_files;
       i.start_attempts = 0;
       if (recovered && i.current_turn === recovered) i.current_turn = null;
       // A new runner process tails its file from what it is told is durable: a rewrite the old one left
@@ -2534,9 +2573,12 @@ export class AgentDO extends DurableObject<Env> {
       ...(this.rel.lastIn(CHAN) !== undefined ? { last_seq: this.rel.lastIn(CHAN) } : {}),
       // This AgentDO answers `approval_check`: the runner holds a rule's `ask` with it instead of `escalation`.
       rule_approvals: true,
+      // And takes `file_upload` (docs/interfaces/control-host/session/#sandbox-files).
+      files: true,
     });
     if (!newLineage && hello.last_seq !== undefined) this.rel.ack(CHAN, hello.last_seq);
-    for (const m of this.rel.pendingAfter(CHAN, newLineage ? undefined : hello.last_seq)) this.send(ws, m as AgentToRunner);
+    // A resend carries files' URLs signed now: the ones it was first sent with may have expired since.
+    for (const m of this.rel.pendingAfter(CHAN, newLineage ? undefined : hello.last_seq)) this.send(ws, this.resigned(m as AgentToRunner, info.agent));
     // A tool list change this brain wasn't told of (it was disconnected): tell it now.
     if (this.toolsOwed(info)) this.sendToolsChanged(ws);
     this.pushCache();
@@ -2829,7 +2871,7 @@ export class AgentDO extends DurableObject<Env> {
   // ---------------------------------------------------------------------------------------------
 
   /** Queue a turn, once per `requestId`. */
-  async enqueueTurn(input: TurnInput, requestId?: string, tainted = false, external = true): Promise<string> {
+  async enqueueTurn(input: TurnInput & StoredFiles, requestId?: string, tainted = false, external = true): Promise<string> {
     const info = this.load(); // an agent never created (a subscriber id naming nobody) is refused
     const prior = requestId ? this.queue.turnFor(requestId) : undefined;
     if (prior) return prior;
@@ -2878,7 +2920,8 @@ export class AgentDO extends DurableObject<Env> {
       });
       this.queue.recordHandsEpoch(turn, e);
     }
-    const input: TurnInput = note ? { ...next.input, text: `${note}\n\n${next.input.text}` } : next.input;
+    const stored: TurnInput & StoredFiles = note ? { ...next.input, text: `${note}\n\n${next.input.text}` } : next.input;
+    const input = this.wireInput(stored);
     this.pushReliable((seq) => ({ type: "run_turn", seq, turn, input }));
     await this.syncActivity();
   }
@@ -3019,7 +3062,8 @@ export class AgentDO extends DurableObject<Env> {
   }
 
   async turns(): Promise<{ turn: string; status: TurnStatus; input: TurnInput }[]> {
-    return this.queue.list();
+    // The stored input without its files' refs (the text a client posted is what it sees).
+    return this.queue.list().map((t) => ({ ...t, input: { kind: t.input.kind, text: t.input.text } }));
   }
 
   /**
@@ -3031,10 +3075,19 @@ export class AgentDO extends DurableObject<Env> {
    * timer. Input, whatever it says it is from. An ended agent refuses it (404).
    */
   async postInbox(from: string, text: string, interrupt = false, requestId?: string, tainted = false): Promise<string> {
+    return this.postInboxFiles(from, text, interrupt, requestId, tainted, []);
+  }
+
+  /**
+   * `postInbox` with files (`fil_` ids, at most `MAX_INBOX_FILES`), each one its client uploaded (`in`) and not
+   * expired; anything else is refused (400). A method of its own: a Worker reaching an AgentDO still on the
+   * previous release gets a retryable 503, never a message whose files were silently dropped.
+   */
+  async postInboxFiles(from: string, text: string, interrupt: boolean, requestId: string | undefined, tainted: boolean, files: string[]): Promise<string> {
     const prior = requestId ? this.queue.messageFor(requestId) : undefined;
     if (prior) return prior;
     this.refuseEnded(this.load(), "messages");
-    return this.deliver(from, text, interrupt, requestId, tainted, true);
+    return this.deliver(from, text, interrupt, requestId, tainted, true, this.inboxFiles(files));
   }
 
   /** The platform's own note about the agent's work (a sandbox move, a task's exit): not input, and dropped once it has ended. */
@@ -3043,19 +3096,24 @@ export class AgentDO extends DurableObject<Env> {
     await this.deliver(SYSTEM_SENDER, text, false, undefined, false, false);
   }
 
-  private async deliver(from: string, text: string, interrupt: boolean, requestId: string | undefined, tainted: boolean, external: boolean): Promise<string> {
+  private async deliver(
+    from: string, text: string, interrupt: boolean, requestId: string | undefined, tainted: boolean, external: boolean, files: FileRef[] = [],
+  ): Promise<string> {
     const info = this.load();
-    const message: InboxMessage = { id: newId("msg_"), from, text, interrupt, ts_ms: Date.now() };
+    // Stored with its files' refs (`file_refs`, never sent): their lines and signed URLs are made each time it is sent.
+    const message: InboxMessage & StoredFiles = { id: newId("msg_"), from, text, interrupt, ts_ms: Date.now(), ...(files.length ? { file_refs: files } : {}) };
     // Another agent's text reaches the model inline: when it may be tainted, so is the session.
     if (tainted) this.kvPut("read_tainted", true);
     if (external) this.inputArrived();
     if (info.current_turn) {
       this.queue.mirror(message, info.current_turn, requestId);
-      this.pushReliable((seq) => ({ type: "inbox", seq, message }));
+      const wire = this.wireMessage(message);
+      this.pushReliable((seq) => ({ type: "inbox", seq, message: wire }));
       this.pushCache();
     } else {
       this.queue.recordAsTurn(message, requestId);
-      await this.enqueueTurn({ kind: "inbox", text: inboxTurnText(message) }, requestId && `inbox/${requestId}`, false, external);
+      const input = { kind: "inbox" as const, text: inboxTurnText(message), ...(files.length ? { file_refs: files } : {}) };
+      await this.enqueueTurn(input, requestId && `inbox/${requestId}`, false, external);
     }
     return message.id;
   }
@@ -3173,7 +3231,7 @@ export class AgentDO extends DurableObject<Env> {
   }
 
   private currentCache(info: AgentInfo): AgentCache {
-    return { version: info.cache_version, rules: info.rules, inbox: this.queue.mirrored(), max_stop_continuations: 5 };
+    return { version: info.cache_version, rules: info.rules, inbox: this.queue.mirrored().map((m) => this.wireMessage(m, info)), max_stop_continuations: 5 };
   }
 
   /**
@@ -3558,6 +3616,223 @@ export class AgentDO extends DurableObject<Env> {
   // Brokered actions and egress widening (docs/agents/tools/#taint-and-sinks)
   // ---------------------------------------------------------------------------------------------
 
+  // ---------------------------------------------------------------------------------------------
+  // Sandbox files (docs/control-plane/durable-objects/agent/#sandbox-files)
+  // ---------------------------------------------------------------------------------------------
+
+  /** Signs blob URLs for files, valid `FILE_URL_TTL_MS` from now. */
+  private signer(): (key: string) => string {
+    const exp = Date.now() + FILE_URL_TTL_MS;
+    return (key) => signBlobUrlSync(this.env.HOST_TOKEN_SECRET, this.env.PUBLIC_BASE_URL, key, exp);
+  }
+
+  /**
+   * A stored message as its runner gets it, decided when it is sent: a line per file in its text, and, for a
+   * runner whose hello had `files`, the files with URLs signed now. Its `file_refs` stay here.
+   */
+  private wireMessage(m: InboxMessage & StoredFiles, info = this.load()): InboxMessage {
+    const { file_refs, files: _sent, ...rest } = m;
+    const refs = file_refs ?? [];
+    if (!refs.length) return rest;
+    const on = info.runner_files === true;
+    const sign = this.signer();
+    return { ...rest, text: withFileLines(rest.text, refs, on), ...(on ? { files: refs.map((f) => delivery(f, info.agent, sign)) } : {}) };
+  }
+
+  /** A stored turn input as its runner gets it (as `wireMessage`). */
+  private wireInput(input: TurnInput & StoredFiles): TurnInput {
+    const { file_refs, files: _sent, ...rest } = input;
+    const refs = file_refs ?? [];
+    if (!refs.length) return rest;
+    const info = this.load();
+    const on = info.runner_files === true;
+    const sign = this.signer();
+    return { ...rest, text: withFileLines(rest.text, refs, on), ...(on ? { files: refs.map((f) => delivery(f, info.agent, sign)) } : {}) };
+  }
+
+  /** A reliable message being sent again, its files' URLs signed now (the first send's may have expired). */
+  private resigned(m: AgentToRunner, agent: string): AgentToRunner {
+    const sign = this.signer();
+    const fresh = <T extends { files?: { id: string; url: string }[] }>(x: T): T =>
+      x.files?.length ? { ...x, files: x.files.map((f) => ({ ...f, url: sign(fileKey(agent, f.id)) })) } : x;
+    switch (m.type) {
+      case "inbox":
+        return { ...m, message: fresh(m.message) };
+      case "run_turn":
+        return { ...m, input: fresh(m.input) };
+      case "cache_update":
+        return { ...m, cache: { ...m.cache, inbox: m.cache.inbox.map(fresh) } };
+      default:
+        return m;
+    }
+  }
+
+  /** An inbox post's files: each an `in` file of this agent, readable now; anything else refused (400). */
+  private inboxFiles(ids: string[]): FileRef[] {
+    if (ids.length > MAX_INBOX_FILES) throw new NestError(ErrorCodes.INVALID_MESSAGE, `a message carries at most ${MAX_INBOX_FILES} files`);
+    if (new Set(ids).size !== ids.length) throw new NestError(ErrorCodes.INVALID_MESSAGE, "a file is named twice");
+    return ids.map((id) => {
+      const f = FILE_ID.test(id) ? this.files.readable(id) : undefined;
+      if (!f || f.direction !== "in") {
+        throw new NestError(ErrorCodes.INVALID_MESSAGE, `${id} isn't a file uploaded to this agent (POST /v1/agents/<id>/files), or it has expired`);
+      }
+      return pickRef(f);
+    });
+  }
+
+  /** Arm the `files` deadline for the next row due (keeping an earlier one); its synchronous part writes it in the caller's step. */
+  private armFiles(): void {
+    const next = this.files.nextDue();
+    if (next === null) return;
+    this.deadlines.set("files", next, true).catch((e: unknown) => console.error(`agent ${this.load().agent}: arming files failed`, e));
+  }
+
+  /**
+   * The `files` deadline: rows past retention, reservations never committed, stale upload buffers, and every
+   * file once the agent's end is done, go. Each row is marked `deleting` (gone to readers) before its object's
+   * delete, and is removed only once R2 took it; a failed delete is tried again.
+   */
+  private async sweepFiles(): Promise<void> {
+    if (!this.exists()) return;
+    const now = Date.now();
+    this.files.markDue(now, !!this.load().ended?.done_ms);
+    this.files.dropStale(now);
+    const rows = this.files.deleting();
+    if (rows.length) {
+      await this.env.BUCKET.delete(rows.map((r) => r.r2_key));
+      this.files.forget(rows.map((r) => r.id));
+    }
+    const next = this.files.nextDue();
+    if (next !== null) await this.deadlines.set("files", Math.max(next, now));
+  }
+
+  /**
+   * One `file_upload` chunk (docs/interfaces/control-host/session/#sandbox-files). Chunks are buffered in
+   * `file_parts` in one synchronous step each; the last is checked (size, sha256) and put to R2 once. A call
+   * that already produced a file answers it again; one being put is waited for (single-flight). The answer, or
+   * null for a chunk that needs none.
+   */
+  private async fileUpload(ws: WebSocket, m: Extract<RunnerToAgent, { type: "file_upload" }>): Promise<FileUploadOutcome | null> {
+    // An upload restarted from 0 is a new attempt; after a refusal, the rest of that attempt's chunks get no answer.
+    if (m.offset === 0) this.refusedUploads.delete(m.call);
+    else if (this.refusedUploads.has(m.call)) return null;
+    const refuse = (code: string, message: string): FileUploadOutcome => {
+      this.files.drop(m.call);
+      if (this.refusedUploads.size >= 1000) this.refusedUploads.clear();
+      this.refusedUploads.add(m.call);
+      return { status: "error", error: errorBody(code, message) };
+    };
+    if (!this.current(ws.deserializeAttachment() as Attachment)) return refuse(ErrorCodes.STALE_EPOCH, "not the current runner process or epoch");
+    const flight = this.publishing.get(m.call);
+    if (flight) return m.last ? flight : null;
+    const dedup = `call:${m.call}`;
+    const prior = this.files.byDedup(dedup);
+    if (prior?.state === "ready") return m.last ? { status: "ok", file: pickRef(prior) } : null;
+    // A reservation no put is in flight for (this object restarted mid-put) or a file going: the call starts afresh.
+    if (prior) this.files.release(prior.id);
+    if (m.size > MAX_FILE_BYTES) return refuse(ErrorCodes.TOO_LARGE, `file is ${m.size} bytes, over the ${MAX_FILE_BYTES}-byte limit`);
+    if (!/^[0-9a-f]{64}$/.test(m.sha256)) return refuse(ErrorCodes.INVALID_MESSAGE, "sha256 must be 64 lowercase hex digits");
+    let data: Uint8Array;
+    try {
+      data = b64ToBytes(m.data_b64);
+    } catch {
+      return refuse(ErrorCodes.INVALID_MESSAGE, "data_b64 isn't base64");
+    }
+    if (data.length > MAX_FILE_CHUNK_BYTES) return refuse(ErrorCodes.INVALID_MESSAGE, `a chunk carries at most ${MAX_FILE_CHUNK_BYTES} bytes`);
+    if (m.offset === 0) {
+      this.files.begin({ call: m.call, name: displayName(m.name), size: m.size, ...(mediaType(m.media_type) ? { media_type: mediaType(m.media_type) } : {}), sha256: m.sha256 });
+      this.armFiles();
+    } else {
+      const u = this.files.upload(m.call);
+      if (!u) return refuse(ErrorCodes.INVALID_MESSAGE, `no upload of ${m.call} is in progress: start again from offset 0`);
+      if (u.next !== m.offset) return refuse(ErrorCodes.INVALID_MESSAGE, `expected offset ${u.next}, got ${m.offset}: start again from offset 0`);
+      if (u.size !== m.size || u.sha256 !== m.sha256) return refuse(ErrorCodes.INVALID_MESSAGE, "size or sha256 differs from the upload's first chunk");
+    }
+    const end = m.offset + data.length;
+    if (end > m.size) return refuse(ErrorCodes.INVALID_MESSAGE, `${end} bytes for a ${m.size}-byte file`);
+    this.files.append(m.call, m.offset, data);
+    if (!m.last) return null;
+    if (end !== m.size) return refuse(ErrorCodes.INVALID_MESSAGE, `the last chunk ends at ${end}, but the file is ${m.size} bytes`);
+    const u = this.files.upload(m.call)!;
+    const bytes = this.files.bytes(m.call);
+    if (sha256Hex(bytes) !== m.sha256) return refuse(ErrorCodes.INVALID_MESSAGE, "sha256 doesn't match the bytes");
+    // One step: the reservation (with its sweep armed), and the buffer gone; then the one put.
+    const agent = this.load().agent;
+    const id = newId("fil_");
+    this.files.reserve({ id, agent, direction: "out", name: u.name, ...(u.media_type ? { media_type: u.media_type } : {}), dedup });
+    this.files.drop(m.call);
+    this.armFiles();
+    const put = this.putFile(agent, id, bytes, u.size, u.sha256, u.media_type);
+    this.publishing.set(m.call, put);
+    try {
+      return await put;
+    } finally {
+      this.publishing.delete(m.call);
+    }
+  }
+
+  /** A runner's checked upload into R2, then its row `ready` and its client told (`agent.file_published`). */
+  private async putFile(agent: string, id: string, bytes: Uint8Array, size: number, sha256: string, media?: string): Promise<FileUploadOutcome> {
+    const key = fileKey(agent, id);
+    try {
+      await this.hook("fileUpload:beforePut");
+      await this.env.BUCKET.put(key, bytes, { sha256, ...(media ? { httpMetadata: { contentType: media } } : {}) });
+    } catch (e) {
+      console.warn(`agent ${agent}: storing file ${id} failed`, e);
+      // The call may upload again; this reservation is swept with whatever reached R2.
+      this.files.release(id);
+      return { status: "error", error: errorBody(ErrorCodes.INTERNAL, "storing the file failed; upload it again", true) };
+    }
+    // Re-read after the put: the agent's end may have marked its files to go meanwhile.
+    if (!this.files.commit(id, size, sha256)) {
+      await this.env.BUCKET.delete(key).catch((e: unknown) => console.warn(`agent ${agent}: deleting file ${id} after its end failed`, e));
+      return { status: "error", error: errorBody(ErrorCodes.UNKNOWN_AGENT, "the agent has ended") };
+    }
+    const file = pickRef(this.files.get(id)!);
+    const info = this.load();
+    this.emit(info, `${agent}/file/${id}`, { type: "agent.file_published", agent, file });
+    return { status: "ok", file };
+  }
+
+  /**
+   * A client's upload (`POST /v1/agents/<id>/files`), reserved before the Worker puts its bytes in R2: the
+   * reservation and its sweep in one step. An `Idempotency-Key` that already produced a file answers it.
+   */
+  async reserveFile(name: string, media_type: string | undefined, key: string | undefined): Promise<{ id: string; file?: FileRef }> {
+    const info = this.load();
+    this.refuseEnded(info, "files");
+    const dedup = key === undefined ? null : `key:${key}`;
+    if (dedup) {
+      const prior = this.files.byDedup(dedup);
+      if (prior && this.files.readable(prior.id)) return { id: prior.id, file: pickRef(prior) };
+      // Expired, or a reservation still in flight (or abandoned): this upload takes the key, the other stays a file of its own.
+      if (prior) this.files.release(prior.id);
+    }
+    const id = newId("fil_");
+    this.files.reserve({ id, agent: info.agent, direction: "in", name: displayName(name), ...(mediaType(media_type) ? { media_type: mediaType(media_type) } : {}), dedup });
+    this.armFiles();
+    return { id };
+  }
+
+  /** The reserved upload's bytes are in R2: its file, or null if it is gone meanwhile (the agent ended; the Worker deletes the object). */
+  async commitFile(id: string, size: number, sha256: string): Promise<FileRef | null> {
+    if (!this.exists() || !this.files.commit(id, size, sha256)) return null;
+    return pickRef(this.files.get(id)!);
+  }
+
+  /** A file to download: stored, this agent's, not expired; null otherwise. An ended agent answers `unknown_agent`. */
+  async fileFor(id: string): Promise<(FileRef & { r2_key: string }) | null> {
+    this.refuseEnded(this.load(), "files");
+    const f = FILE_ID.test(id) ? this.files.readable(id) : undefined;
+    return f ? { ...pickRef(f), r2_key: f.r2_key } : null;
+  }
+
+  /** Its files, oldest first. */
+  async listFiles(): Promise<ListedFile[]> {
+    this.refuseEnded(this.load(), "files");
+    return this.files.list();
+  }
+
   private broker() {
     return this.env.BROKER.get(this.env.BROKER.idFromName("broker"));
   }
@@ -3922,6 +4197,7 @@ export class AgentDO extends DurableObject<Env> {
       client_events: async () => {
         if (await this.outbox.handOff(this.env)) await this.deadlines.set("client_events", Date.now());
       },
+      files: () => this.sweepFiles(),
     };
     // An end's deadlines a rolled-back release dropped (it has no handler for them) come back here: the
     // hourly `prune` keeps the alarm running.
@@ -3940,6 +4216,9 @@ export class AgentDO extends DurableObject<Env> {
       if (!this.deadlines.has("seg_trash") && this.sql.exec("SELECT 1 FROM seg_trash LIMIT 1").toArray().length) await this.deadlines.set("seg_trash", Date.now());
       // Events whose hand-off a rolled-back release dropped (no handler for `client_events`).
       if (this.outbox.waiting() && !this.deadlines.has("client_events")) await this.deadlines.set("client_events", Date.now());
+      // Files whose retention a rolled-back release dropped (no handler for `files`).
+      const filesDue = this.files.nextDue();
+      if (filesDue !== null && !this.deadlines.has("files")) await this.deadlines.set("files", filesDue);
     }
     await this.deadlines.runDue(Date.now(), async (key) => {
       if (key.startsWith(ASK_DEADLINE)) return this.askWindowLapsed(key.slice(ASK_DEADLINE.length));
