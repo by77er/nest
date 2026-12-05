@@ -3,6 +3,7 @@
 // webhook's signature and retry schedule. Nothing here knows any one client.
 import { withTimeout } from "./reliable";
 import type { Env } from "../env";
+import type { FileRef } from "../protocol/control";
 import { hex } from "./util";
 
 /** What a client hears, for every agent and sandbox in its subtree; `id` is for deduplication. */
@@ -12,6 +13,7 @@ export type ClientEvent =
   | { type: "agent.ask"; agent: string; ask: string; question: string; approval?: { name: string; tool: string } }
   | { type: "agent.error"; agent: string; code: string; message: string }
   | { type: "agent.timer_fired"; agent: string; timer: string; note: string; next_ms?: number }
+  | { type: "agent.file_published"; agent: string; file: FileRef }
   | { type: "sandbox.destroyed"; sandbox: string };
 export type StampedEvent = ClientEvent & { id: string };
 

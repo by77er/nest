@@ -5,11 +5,13 @@ pub mod files;
 pub mod glob;
 pub mod grep;
 pub mod read;
+pub mod transfer;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use nest_protocol::guest::framed::{FramedReader, write_json};
+use nest_protocol::guest::frame::Kind;
+use nest_protocol::guest::framed::{FramedReader, write, write_json};
 use nest_protocol::guest::{
     HandsCancel, HandsDetail, HandsOp, HandsRequest, HandsResponse, HandsResult, PROTOCOL_VERSION, ToolContent,
     error_code,
@@ -24,18 +26,38 @@ use crate::framed::{err, parse_json};
 use crate::state::{Gate, Guest};
 use crate::transport::Conn;
 
+/// Frames queued for the host, written in order. Bounded, so a `FileGet` reads its file no
+/// faster than the host takes it.
+pub enum Out {
+    Json(HandsResponse),
+    /// File bytes (`FileGet`), at most [`nest_protocol::guest::FILE_DATA_FRAME_MAX`].
+    Data(Vec<u8>),
+}
+
+/// Frames queued between a tool and the connection's writer.
+const OUT_QUEUE: usize = 4;
+/// `FilePut` `DATA` frames queued between the connection's reader and the tool.
+const DATA_QUEUE: usize = 4;
+/// After a `FilePut`'s result, how long the guest keeps reading (and dropping) the host's frames
+/// before closing: an early answer (an existing file) can meet `DATA` frames already in flight,
+/// and closing on unread bytes would reset the connection under the result.
+pub const PUT_LINGER: Duration = Duration::from_secs(5);
+
 /// Per-call context handed to tools.
 pub struct CallCtx {
     pub call_id: String,
     pub agent_id: AgentId,
     pub cancel: CancellationToken,
-    responses: mpsc::UnboundedSender<HandsResponse>,
+    out: mpsc::Sender<Out>,
+    /// A `FilePut`'s `DATA` frames, in order, taken by the tool. The stream ends at a cancel or
+    /// hangup; frames the tool no longer takes are dropped.
+    data: std::sync::Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
 }
 
 impl CallCtx {
-    /// Tell the host the process is running (Bash only).
+    /// Tell the host the process is running (Bash only, the call's first frame, so never full).
     pub fn started(&self) {
-        let _ = self.responses.send(HandsResponse::Started { call_id: self.call_id.clone() });
+        let _ = self.out.try_send(Out::Json(HandsResponse::Started { call_id: self.call_id.clone() }));
     }
 }
 
@@ -58,25 +80,48 @@ pub async fn serve(guest: Arc<Guest>, conn: Conn) {
         return;
     }
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<HandsResponse>();
+    let (tx, mut rx) = mpsc::channel::<Out>(OUT_QUEUE);
     let writer = tokio::spawn(async move {
-        while let Some(resp) = rx.recv().await {
-            let last = !matches!(resp, HandsResponse::Started { .. });
-            if write_json(&mut wr, &resp).await.is_err() || last {
+        while let Some(out) = rx.recv().await {
+            let (sent, last) = match &out {
+                Out::Json(resp) => {
+                    (write_json(&mut wr, resp).await, !matches!(resp, HandsResponse::Started { .. } | HandsResponse::FileMeta { .. }))
+                }
+                Out::Data(bytes) => (write(&mut wr, Kind::Data, bytes).await, false),
+            };
+            if sent.is_err() || last {
                 break;
             }
         }
     });
     let cancel = CancellationToken::new();
-    let watcher = {
+    let is_put = matches!(req.op, HandsOp::FilePut(_));
+    let (data_tx, data_rx) = if is_put {
+        let (t, r) = mpsc::channel(DATA_QUEUE);
+        (Some(t), Some(r))
+    } else {
+        (None, None)
+    };
+    let mut watcher = {
         let cancel = cancel.clone();
         tokio::spawn(async move {
-            // Any later frame must be `cancel`; EOF (hangup) also cancels.
+            // Later frames are `cancel`, or a `FilePut`'s `DATA` (handed to the tool in order,
+            // dropped once it stops taking them). A cancel or EOF (hangup) cancels the call and
+            // ends the `DATA` stream.
+            let mut data_tx = data_tx;
             loop {
                 match reader.next().await {
+                    Ok(Some(f)) if f.kind == Kind::Data => {
+                        if let Some(tx) = &data_tx
+                            && tx.send(f.payload).await.is_err()
+                        {
+                            data_tx = None;
+                        }
+                    }
                     Ok(Some(f)) => {
                         if parse_json::<HandsCancel>(&f).is_ok() {
                             cancel.cancel();
+                            data_tx = None;
                         }
                     }
                     _ => {
@@ -88,7 +133,13 @@ pub async fn serve(guest: Arc<Guest>, conn: Conn) {
         })
     };
 
-    let ctx = CallCtx { call_id: call_id.clone(), agent_id: req.agent_id.clone(), cancel, responses: tx.clone() };
+    let ctx = CallCtx {
+        call_id: call_id.clone(),
+        agent_id: req.agent_id.clone(),
+        cancel,
+        out: tx.clone(),
+        data: std::sync::Mutex::new(data_rx),
+    };
     set_running(&guest, &req.agent_id, 1);
     debug!(call_id, tool = req.op.tool_name(), "hands call");
     let outcome = run_tool(&guest, req.op, &ctx).await;
@@ -97,10 +148,15 @@ pub async fn serve(guest: Arc<Guest>, conn: Conn) {
         Ok(result) => HandsResponse::Result { call_id, result },
         Err(error) => HandsResponse::Error { call_id, error },
     };
-    let _ = tx.send(resp);
+    let _ = tx.send(Out::Json(resp)).await;
     drop(tx);
+    // A tool still running past its answer (abandoned at cancel or the deadline) stops.
+    ctx.cancel.cancel();
     drop(ctx);
     let _ = writer.await;
+    if is_put {
+        let _ = tokio::time::timeout(PUT_LINGER, &mut watcher).await;
+    }
     watcher.abort();
 }
 
@@ -147,10 +203,21 @@ async fn run_tool(guest: &Arc<Guest>, op: HandsOp, ctx: &CallCtx) -> Result<Hand
             blocking(guest, ctx, d, move |g, a, c| glob::run(g, a, i, c)).await
         }
         HandsOp::Grep(i) => grep::run(guest, &ctx.agent_id, i, ctx).await,
-        // Not served yet: this guest doesn't advertise `file_transfer`, so no host sends them.
-        // Refused as `bad_request`, as before these ops parsed.
-        op @ (HandsOp::FileGet(_) | HandsOp::FilePut(_)) => {
-            Err(err(error_code::BAD_REQUEST, format!("{} is not supported by this guest", op.tool_name()), false))
+        HandsOp::FileGet(i) => {
+            let path = transfer::expand(guest, &ctx.agent_id, &i.file_path)?;
+            let d = HandsDetail::FileGet { path: path.display().to_string(), size: 0 };
+            let (out, call_id) = (ctx.out.clone(), ctx.call_id.clone());
+            blocking(guest, ctx, d, move |_, _, c| transfer::get(&path, i.max_bytes, &call_id, &out, c)).await
+        }
+        HandsOp::FilePut(i) => {
+            let path = transfer::expand(guest, &ctx.agent_id, &i.file_path)?;
+            if let Some(refused) = transfer::check_put(&path, &i)? {
+                return Ok(refused);
+            }
+            let data = ctx.data.lock().unwrap().take().ok_or_else(|| err(error_code::INTERNAL, "no DATA stream", false))?;
+            // Not raced against cancel: the tool sees the cancel itself (its DATA stream ends), and
+            // answers only once its temporary file is gone.
+            run_blocking(guest, ctx, None, move |_, _, c| transfer::put(&path, &i, data, c)).await
         }
     }
 }
@@ -158,6 +225,15 @@ async fn run_tool(guest: &Arc<Guest>, op: HandsOp, ctx: &CallCtx) -> Result<Hand
 /// Run a file tool on a blocking thread **as the sandbox user** (see [`AsUser`]), returning early
 /// on cancel or at [`FILE_TOOL_DEADLINE`].
 async fn blocking<F>(guest: &Arc<Guest>, ctx: &CallCtx, interrupted: HandsDetail, f: F) -> Result<HandsResult, ErrorBody>
+where
+    F: FnOnce(&Guest, &AgentId, &CancellationToken) -> Result<HandsResult, ErrorBody> + Send + 'static,
+{
+    run_blocking(guest, ctx, Some(interrupted), f).await
+}
+
+/// [`blocking`], returning early on cancel only with an `interrupted` detail; without one the
+/// tool must notice the cancel itself.
+async fn run_blocking<F>(guest: &Arc<Guest>, ctx: &CallCtx, interrupted: Option<HandsDetail>, f: F) -> Result<HandsResult, ErrorBody>
 where
     F: FnOnce(&Guest, &AgentId, &CancellationToken) -> Result<HandsResult, ErrorBody> + Send + 'static,
 {
@@ -170,9 +246,18 @@ where
             .map_err(|e| err(error_code::INTERNAL, format!("could not switch to the sandbox user: {e}"), false))?;
         f(&g, &a, &cancel)
     });
+    let on_cancel = async {
+        match interrupted {
+            Some(d) => {
+                ctx.cancel.cancelled().await;
+                d
+            }
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         r = job => r.unwrap_or_else(|e| Err(err(error_code::INTERNAL, format!("tool panicked: {e}"), false))),
-        _ = ctx.cancel.cancelled() => Ok(text(true, "[Interrupted]", interrupted)),
+        d = on_cancel => Ok(text(true, "[Interrupted]", d)),
         _ = tokio::time::sleep(FILE_TOOL_DEADLINE) => Err(err(error_code::INTERNAL, format!("tool did not finish within {}s", FILE_TOOL_DEADLINE.as_secs()), true)),
     }
 }

@@ -74,7 +74,10 @@ The checks:
 | `GET` | `/v1/agents/<agent>/transcript` | Subtree. |
 | `GET` | `/v1/agents/<agent>/trace` | Subtree ([live trace](#live-trace)). |
 | `GET` | `/v1/agents/<agent>/trace/history` | Subtree. |
-| `POST` | `/v1/agents/<agent>/inbox` | Subtree. `from` defaults to the client's id. Any other is a label of its own ([inbox senders](#inbox-senders)): never one of nest's senders or a principal's id (403), shown with the client's id, and it taints the session. An ended agent refuses it (404). |
+| `POST` | `/v1/agents/<agent>/inbox` | Subtree. `from` defaults to the client's id. Any other is a label of its own ([inbox senders](#inbox-senders)): never one of nest's senders or a principal's id (403), shown with the client's id, and it taints the session. `files` are its own uploads ([files](#files)). An ended agent refuses it (404). |
+| `POST` | `/v1/agents/<agent>/files` | Subtree ([files](#files)). An ended agent refuses it (404). |
+| `GET` | `/v1/agents/<agent>/files` | Subtree. |
+| `GET` | `/v1/agents/<agent>/files/<file>` | Subtree. Another agent's file, an unknown or an expired one is 404. |
 | `POST` | `/v1/agents/<agent>/interrupt` | Subtree. |
 | `POST` | `/v1/agents/<agent>/start` | Subtree. `host` is the operator's (403). With `restart: true`, `launch: {model?, effort?}` restarts the brain on them, resuming its session, and `when: "idle"` only between turns (else `409 busy`) ([restarting on another model](../#restarting-on-another-model)). |
 | `POST` | `/v1/agents/<agent>/stop` | Subtree. `destroy_sandbox` (with `end: true`) destroys the agent's sandbox if the client could `DELETE` it (one in its subtree, such as one it created) or it was made for that agent, and only if nothing else is attached when its end detaches it. Without `destroy_sandbox`, an ephemeral agent's end destroys only a sandbox made for it. |
@@ -207,6 +210,7 @@ POST /v1/agents
   - `agent.ask {agent, ask, question, approval?}`;
   - `agent.error {agent, code, message}` (`start_refused`: every start refused for good that leaves the agent `errored`, whatever the cause, with the reason in `message`; a refusal while a brain still runs sends none (a credential the grant no longer names or that isn't stored, say); `restart_refused`: a restart given up after 5 retryable failures in a row while its brain still runs; `errored`: its brain kept failing; or the runner's own error code);
   - `agent.timer_fired {agent, timer, note, next_ms?}` ([timers](#timers)); `next_ms` is a repeating timer's next firing;
+  - `agent.file_published {agent, file}` ([files](#files)): the agent published a file from its sandbox (`publish_file`); `file` is its `FileRef`;
   - `sandbox.destroyed {sandbox}`.
 - **Delivery:** to the client's webhook (`PUT /v1/clients/self/webhook {url}`, `https` only), signed with `Nest-Signature: t=<ms>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>`, with the event's `id` for deduplication. The secret is shown once, when the webhook is set.
 - **A client never blocks an agent:**
@@ -291,6 +295,16 @@ A client's bindings put its secrets into its own sandboxes' requests at nest-pro
 An agent with the [`timers`](../../../agents/capabilities/timers/) capability sets named timers (`timer_set {name, after_s? | at_ms?, every_s?, note?}`, `timer_cancel {name}`, `timer_list`); one with `every_s` repeats at that interval until cancelled. A fired timer is an inbox message from `timer` (`timer "<name>" fired: <note>`; a repeating one's reads `fired (repeats every <interval>; timer_cancel stops it)`) that wakes the agent.
 - **A client** sees its agents' timers with `GET /v1/agents/<id>/timers` (`{timers: [{name, at_ms, note, set_ms, every_ms?}]}`) and cancels one with `DELETE /v1/agents/<id>/timers/<name>`. Each firing posted is an `agent.timer_fired` event (one skipped, while an earlier one waits or a stop holds, is none).
 - **Waiting for a domain condition is the app's job:** post to the agent's inbox when it holds, and let the agent's timer be the timeout ([the pattern](../../../agents/capabilities/timers/#waiting-is-a-pattern-not-a-tool)).
+
+## Files
+
+**Built (2026-12-05), AgentDO's side:** an agent's app hands it files and gets the files it publishes, any type, at most 25 MiB each (`MAX_FILE_BYTES`). They are kept in R2 under `files/<agent>/<fil>` ([data](../../../data/)); the runner moves them in and out of the sandbox ([session](../../../interfaces/control-host/session/#sandbox-files)). A `FileRef` is `{id: fil_…, name, size, media_type?, sha256}` (`sha256` lowercase hex).
+- **Upload:** `POST /v1/agents/<id>/files?name=<name>` with the raw bytes as the body; `Content-Type` is the file's `media_type` (none stored without one). Answers `201 {file}`. Over 25 MiB is `413 too_large`, from `Content-Length` before anything is read, or once a streamed body passes it. `name` is a display name: its last path segment, control characters removed, at most 255 characters. With an `Idempotency-Key` (1-128 characters, per agent) a key that already produced a file answers that file and its body is not read; one whose earlier upload is still in flight starts its own.
+- **Download:** `GET /v1/agents/<id>/files/<file>` gives the bytes with `content-type` (the stored type, else `application/octet-stream`), `content-length`, `x-nest-sha256` and `content-disposition: attachment; filename*=UTF-8''<name>`. Another agent's file, an unknown one and an expired one answer 404 `not_found`.
+- **List:** `GET /v1/agents/<id>/files` is `{files: [FileRef + {direction, created_ms}]}`, oldest first: `in` the client uploaded, `out` the agent published.
+- **To the agent:** `POST /v1/agents/<id>/inbox {text, files: [fil_…]}`, at most 10 (`MAX_INBOX_FILES`), each an `in` file of this agent that hasn't expired, each once (else `400 invalid_message`). nest appends a line per file to the text, `[file] <name> (<size>) → ~/uploads/<fil>/<name>`, and the runner puts the file there before the model reads the message. To a runner that can't yet, the line says so instead (`: not delivered (this agent's runner can't receive files yet)`); with no sandbox, the runner adds why. Sizes read `17 B`, `47.1 KiB`, `3.2 MiB`.
+- **From the agent:** its `publish_file` tool stores a file (`out`) and its client hears `agent.file_published`.
+- **Retention:** 7 days from upload or publish (`FILE_RETENTION_MS`), then deleted with its object; all of an agent's files go when its end is done. A missing or ended agent answers `404 unknown_agent` on every route here.
 
 ## Egress
 

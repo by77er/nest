@@ -508,7 +508,11 @@ export type RunnerToAgent = z.output<typeof RunnerToAgent>;
 export const TurnInput = z.object({
   kind: TurnInputKind,
   text: z.string(),
-  /** An inbox turn's files, put in the sandbox before the turn starts; sent only to a runner whose hello had `files`. */
+  /**
+   * The files of the inbox messages the turn carries (a message that arrived between turns, mirrored ones the model
+   * never saw, or the turn a recovery continues), as `InboxMessage.files`: put in the sandbox before the turn starts.
+   * Sent only to a runner whose hello had `files` (`text` has a line for each either way); absent when none.
+   */
   files: z.array(FileDelivery).optional(),
 });
 export type TurnInput = z.output<typeof TurnInput>;
