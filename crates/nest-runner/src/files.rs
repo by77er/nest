@@ -160,7 +160,7 @@ pub async fn publish_with(cfg: &Config, agent: &Arc<Agent>, arguments: Value, ca
     };
     match outcome {
         Ok(FileUploadOutcome::Ok { file }) => ToolCallResult::text(format!(
-            "Published {} ({}) as {}. Your app received it (in Discord: post it with send_message's files).",
+            "Published {} ({}) as {}. Your app received it.",
             file.name,
             format_size(file.size),
             file.id.0
@@ -376,7 +376,7 @@ mod tests {
         s.guest.put_file("~/out/report.bin", data.clone()).await;
         let r = publish_now(&s, serde_json::json!({"path": "~/out/report.bin"})).await;
         assert!(!r.is_error, "{r:?}");
-        assert_eq!(text(&r), "Published report.bin (2.5 MiB) as fil_t1. Your app received it (in Discord: post it with send_message's files).");
+        assert_eq!(text(&r), "Published report.bin (2.5 MiB) as fil_t1. Your app received it.");
         let r = publish_now(&s, serde_json::json!({"path": "~/out/report.bin", "name": "Q3 report.bin"})).await;
         assert!(text(&r).starts_with("Published Q3 report.bin (2.5 MiB) as fil_t1."), "{r:?}");
         let seen = s.uploads.lock().unwrap().clone();
