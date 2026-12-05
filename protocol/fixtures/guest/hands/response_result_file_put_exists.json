@@ -1,0 +1,18 @@
+{
+  "type": "result",
+  "call_id": "toolu_01K",
+  "result": {
+    "is_error": true,
+    "content": [
+      {
+        "type": "text",
+        "text": "/home/nest/uploads/fil_01jbd2k9m4/scores.csv already exists"
+      }
+    ],
+    "detail": {
+      "tool": "FilePut",
+      "path": "/home/nest/uploads/fil_01jbd2k9m4/scores.csv",
+      "size": 0
+    }
+  }
+}

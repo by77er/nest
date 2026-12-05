@@ -259,6 +259,8 @@ impl Session {
             local_bytes: self.tailer.local_bytes(),
             last_seq: (st.last_in > 0).then_some(Seq(st.last_in)),
             tools_changed: true,
+            // Not yet: this runner neither puts inbox files in the sandbox nor publishes files.
+            files: false,
         });
         tx.send(text(&hello)?).await?;
         let ack = loop {
@@ -454,6 +456,8 @@ impl Session {
                 a.resolve_hands(&request, outcome);
             }
             AgentToRunner::ApprovalChecked { request, outcome } => a.resolve_check(&request, Some(outcome)),
+            // Answers a `file_upload`, which this runner never sends.
+            AgentToRunner::FileUploaded { .. } => {}
             AgentToRunner::Ack { up_to } => st.acked(up_to.0),
             AgentToRunner::SegmentAck { durable_bytes, .. } => {
                 st.durable = st.durable.max(durable_bytes);
@@ -695,7 +699,7 @@ mod resolve_tests {
                 let Message::Text(t) = m else { continue };
                 match serde_json::from_str::<RunnerToAgent>(&t).unwrap() {
                     RunnerToAgent::Hello(_) => {
-                        let ack = AgentToRunner::HelloAck { protocol_version: 1, durable_bytes: 0, last_seq: None, rule_approvals: false };
+                        let ack = AgentToRunner::HelloAck { protocol_version: 1, durable_bytes: 0, last_seq: None, rule_approvals: false, files: false };
                         wtx.send(Message::Text(serde_json::to_string(&ack).unwrap().into())).await.unwrap();
                     }
                     RunnerToAgent::HandsResolve { request } => {
@@ -764,7 +768,7 @@ mod resolve_tests {
                     let Some(Ok(Message::Text(t))) = m else { break };
                     match serde_json::from_str::<RunnerToAgent>(&t).unwrap() {
                         RunnerToAgent::Hello(_) => {
-                            let ack = AgentToRunner::HelloAck { protocol_version: 1, durable_bytes: 0, last_seq: None, rule_approvals: takes_checks };
+                            let ack = AgentToRunner::HelloAck { protocol_version: 1, durable_bytes: 0, last_seq: None, rule_approvals: takes_checks, files: false };
                             wtx.send(Message::Text(serde_json::to_string(&ack).unwrap().into())).await.unwrap();
                         }
                         RunnerToAgent::ApprovalCheck { request, call, tool, .. } => {
@@ -821,7 +825,7 @@ mod resolve_tests {
             while let Some(Ok(m)) = wrx.next().await {
                 let Message::Text(t) = m else { continue };
                 if let RunnerToAgent::Hello(h) = serde_json::from_str::<RunnerToAgent>(&t).unwrap() {
-                    for m in [AgentToRunner::HelloAck { protocol_version: 1, durable_bytes: 0, last_seq: None, rule_approvals: false }, AgentToRunner::ToolsChanged {}] {
+                    for m in [AgentToRunner::HelloAck { protocol_version: 1, durable_bytes: 0, last_seq: None, rule_approvals: false, files: false }, AgentToRunner::ToolsChanged {}] {
                         wtx.send(Message::Text(serde_json::to_string(&m).unwrap().into())).await.unwrap();
                     }
                     // Keep the connection open until the runner side has seen it.
@@ -875,7 +879,7 @@ mod resolve_tests {
                         let reply = match serde_json::from_str::<RunnerToAgent>(&t) {
                             Ok(RunnerToAgent::Hello(_)) => {
                                 h.fetch_add(1, Ordering::SeqCst);
-                                AgentToRunner::HelloAck { protocol_version: 1, durable_bytes: 0, last_seq: None, rule_approvals: false }
+                                AgentToRunner::HelloAck { protocol_version: 1, durable_bytes: 0, last_seq: None, rule_approvals: false, files: false }
                             }
                             Ok(RunnerToAgent::Events { .. }) => AgentToRunner::Error {
                                 error: model::ErrorBody { code: error_codes::INVALID_MESSAGE.into(), message: "schema".into(), retryable: false },
@@ -931,7 +935,7 @@ mod resolve_tests {
                     match serde_json::from_str::<RunnerToAgent>(&t) {
                         Ok(RunnerToAgent::Hello(h)) => {
                             hello_last = h.last_seq.map(|s| s.0);
-                            let ack = AgentToRunner::HelloAck { protocol_version: 1, durable_bytes: 0, last_seq: None, rule_approvals: false };
+                            let ack = AgentToRunner::HelloAck { protocol_version: 1, durable_bytes: 0, last_seq: None, rule_approvals: false, files: false };
                             wtx.send(Message::Text(serde_json::to_string(&ack).unwrap().into())).await.unwrap();
                             let seqs: &[u64] = if conn == 0 { &[1, 3] } else { &[2, 3] };
                             for seq in seqs {
@@ -998,7 +1002,7 @@ mod resolve_tests {
                     match serde_json::from_str::<RunnerToAgent>(&t) {
                         Ok(RunnerToAgent::Hello(h)) => {
                             hello_last = h.last_seq.map(|s| s.0);
-                            let ack = AgentToRunner::HelloAck { protocol_version: 1, durable_bytes: 0, last_seq: None, rule_approvals: false };
+                            let ack = AgentToRunner::HelloAck { protocol_version: 1, durable_bytes: 0, last_seq: None, rule_approvals: false, files: false };
                             wtx.send(Message::Text(serde_json::to_string(&ack).unwrap().into())).await.unwrap();
                             wtx.send(Message::Text(r#"{"type":"run_turn_v2","seq":1}"#.to_string().into())).await.unwrap();
                             wtx.send(Message::Text(r#"{"type":"interrupt","seq":2}"#.to_string().into())).await.unwrap();

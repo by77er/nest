@@ -158,7 +158,7 @@ impl MockDo {
                             RunnerToAgent::Hello(h) => {
                                 l.hellos.push(h);
                                 // The previous release's AgentDO: rule asks escalate (e2e/ checks `approval_check`).
-                                let _ = tx.send(AgentToRunner::HelloAck { protocol_version: 1, durable_bytes: 0, last_seq: None, rule_approvals: false });
+                                let _ = tx.send(AgentToRunner::HelloAck { protocol_version: 1, durable_bytes: 0, last_seq: None, rule_approvals: false, files: false });
                             }
                             RunnerToAgent::Segment { offset, base, data_b64, session, .. } => {
                                 let data = base64::engine::general_purpose::STANDARD.decode(data_b64).unwrap();
@@ -208,6 +208,7 @@ impl MockDo {
                                 let _ = tx.send(AgentToRunner::Ack { up_to: seq });
                             }
                             RunnerToAgent::ApprovalCheck { .. } => panic!("approval_check sent to an AgentDO that didn't say rule_approvals"),
+                            RunnerToAgent::FileUpload { .. } => panic!("file_upload sent to an AgentDO that didn't say files"),
                             RunnerToAgent::Ack { .. } => {}
                         }
                     }
@@ -414,7 +415,7 @@ async fn turn_with_hands_platform_tool_inbox_and_idle_exit() {
         .await;
     assert!(started.0.0.starts_with("ses_") && started.1 == "2.1.296");
 
-    let inbox_msg = InboxMessage { id: MessageId("msg_1".into()), from: "user".into(), text: "please also run the tests".into(), interrupt: false, ts_ms: 0 };
+    let inbox_msg = InboxMessage { id: MessageId("msg_1".into()), from: "user".into(), text: "please also run the tests".into(), interrupt: false, ts_ms: 0, files: vec![] };
     h.send_cache(vec![inbox_msg]).await;
     h.run_turn("trn_one", "PLATFORM hello").await;
 

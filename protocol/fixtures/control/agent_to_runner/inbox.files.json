@@ -1,0 +1,30 @@
+{
+  "type": "inbox",
+  "seq": 12,
+  "message": {
+    "id": "msg_01jb7v5",
+    "from": "user",
+    "text": "Here's the brief and last week's scores.\n[file] brief.pdf (47.1 KiB) → ~/uploads/fil_01jbd3c4r1/brief.pdf\n[file] scores.csv (17 B) → ~/uploads/fil_01jbd3c4r2/scores.csv",
+    "interrupt": false,
+    "ts_ms": 1760270460000,
+    "files": [
+      {
+        "id": "fil_01jbd3c4r1",
+        "name": "brief.pdf",
+        "size": 48213,
+        "media_type": "application/pdf",
+        "sha256": "7dccdd3bc29f50cf87f451aebaa253326ca8208a67bf4628e3b53499d05eac43",
+        "url": "https://nest.example.dev/v1/blobs/files/agt_01jb7n0w1e/fil_01jbd3c4r1?exp=1760274000000&sig=Zm9vYmFy",
+        "path": "~/uploads/fil_01jbd3c4r1/brief.pdf"
+      },
+      {
+        "id": "fil_01jbd3c4r2",
+        "name": "scores.csv",
+        "size": 17,
+        "sha256": "4c3112a7d52e18ec638d29481f18603c4bf5658d087a9838a6da76530ca2d85c",
+        "url": "https://nest.example.dev/v1/blobs/files/agt_01jb7n0w1e/fil_01jbd3c4r2?exp=1760274000000&sig=YmF6cXV4",
+        "path": "~/uploads/fil_01jbd3c4r2/scores.csv"
+      }
+    ]
+  }
+}

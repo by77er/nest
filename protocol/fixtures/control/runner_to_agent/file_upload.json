@@ -1,0 +1,11 @@
+{
+  "type": "file_upload",
+  "request": "req_01jbd3a7x2",
+  "call": "cal_trn01jbd2z-4",
+  "name": "scores.csv",
+  "size": 17,
+  "sha256": "4c3112a7d52e18ec638d29481f18603c4bf5658d087a9838a6da76530ca2d85c",
+  "offset": 0,
+  "data_b64": "bmFtZSxzY29yZQphZGEsMwo=",
+  "last": true
+}

@@ -1,0 +1,13 @@
+{
+  "type": "file_uploaded",
+  "request": "req_01jbd3a7x2",
+  "outcome": {
+    "status": "ok",
+    "file": {
+      "id": "fil_01jbd3b0q8",
+      "name": "scores.csv",
+      "size": 17,
+      "sha256": "4c3112a7d52e18ec638d29481f18603c4bf5658d087a9838a6da76530ca2d85c"
+    }
+  }
+}

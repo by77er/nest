@@ -147,6 +147,11 @@ async fn run_tool(guest: &Arc<Guest>, op: HandsOp, ctx: &CallCtx) -> Result<Hand
             blocking(guest, ctx, d, move |g, a, c| glob::run(g, a, i, c)).await
         }
         HandsOp::Grep(i) => grep::run(guest, &ctx.agent_id, i, ctx).await,
+        // Not served yet: this guest doesn't advertise `file_transfer`, so no host sends them.
+        // Refused as `bad_request`, as before these ops parsed.
+        op @ (HandsOp::FileGet(_) | HandsOp::FilePut(_)) => {
+            Err(err(error_code::BAD_REQUEST, format!("{} is not supported by this guest", op.tool_name()), false))
+        }
     }
 }
 
