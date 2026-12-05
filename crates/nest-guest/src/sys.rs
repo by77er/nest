@@ -172,7 +172,7 @@ pub fn health(guest: &Guest) -> HealthReport {
 
 /// Capabilities advertised in `hello`.
 pub fn capabilities(guest: &Guest) -> Vec<String> {
-    let mut caps = vec!["pty".to_string()];
+    let mut caps = vec!["pty".to_string(), nest_protocol::guest::CAP_FILE_TRANSFER.to_string()];
     if guest.cgroups.enabled() {
         caps.push("cgroup_v2".into());
     }
