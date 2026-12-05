@@ -11,6 +11,7 @@
 //!   runs there; after a stop/kill it is reported as an error event, never silently dropped.
 //! - Turn decisions live in [`crate::brain`]; the actor here applies them.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -20,9 +21,10 @@ use std::time::Duration;
 
 use nest_protocol::control::{SegmentRef, SessionResume};
 use nest_protocol::host::claude::{self, SessionArgs, StreamIn, StreamOut, SystemMessage};
-use nest_protocol::host::runner::{AgentStart, ExitReason, RunnerEvent};
+use nest_protocol::host::runner::{AgentStart, ExitReason, RunnerEvent, StopMode};
 use nest_protocol::control::LaunchConfig;
-use nest_protocol::model::{AgentEventBody, AgentState, ErrorBody, SessionId};
+use nest_protocol::control::TurnInput;
+use nest_protocol::model::{AgentEventBody, AgentState, ErrorBody, SessionId, TurnId};
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use tokio::io::AsyncWriteExt;
@@ -478,6 +480,12 @@ struct Actor {
     /// The last exit's code and signal, for the report.
     exit_status: (Option<i32>, Option<i32>),
     req_n: u64,
+    /// A turn's files are on their way into the sandbox: its cancel. The turn reaches the brain
+    /// with [`AgentCmd::TurnReady`].
+    materializing: Option<CancellationToken>,
+    /// Commands that came after that turn, applied in order once it has started, so an interrupt
+    /// or a later turn never overtakes it.
+    held: VecDeque<AgentCmd>,
 }
 
 impl Actor {
@@ -494,6 +502,8 @@ impl Actor {
             brain: Brain::new(timers, Instant::now()),
             exit_status: (None, None),
             req_n: 0,
+            materializing: None,
+            held: VecDeque::new(),
         }
     }
 
@@ -520,8 +530,28 @@ impl Actor {
 
     /// Returns true when the actor is done.
     fn handle(&mut self, c: AgentCmd) -> bool {
+        if let Some(cancel) = &self.materializing {
+            match &c {
+                // After the turn on AgentDO's channel, so after it here too. An interrupt is for
+                // that turn: its files stop where they are, and it starts and is interrupted at once.
+                AgentCmd::RunTurn { .. } | AgentCmd::Inbox(_) | AgentCmd::Interrupt { .. } | AgentCmd::Stop(StopMode::Graceful) => {
+                    if matches!(&c, AgentCmd::Interrupt { .. }) || matches!(&c, AgentCmd::Inbox(m) if m.interrupt) {
+                        cancel.cancel();
+                    }
+                    self.held.push_back(c);
+                    return false;
+                }
+                AgentCmd::Kill(_) | AgentCmd::Stop(StopMode::Kill) | AgentCmd::StaleEpoch => cancel.cancel(),
+                _ => {}
+            }
+        }
         let input = match c {
+            AgentCmd::RunTurn { turn, input } if !input.files.is_empty() => return self.materialize(turn, input),
             AgentCmd::RunTurn { turn, input } => Input::RunTurn { turn, input },
+            AgentCmd::TurnReady { turn, input } => {
+                self.materializing = None;
+                return self.step(Input::RunTurn { turn, input }) || self.release_held();
+            }
             // The mirror's hooks deliver inbox messages; only an interrupting one acts here.
             AgentCmd::Inbox(m) if m.interrupt => Input::Interrupt { turn: None },
             AgentCmd::Inbox(_) => return false,
@@ -541,6 +571,40 @@ impl Actor {
             }
         };
         self.step(input)
+    }
+
+    /// A turn with files: they go into the sandbox first ([`crate::files::deliver`]), and the turn
+    /// starts once they are done ([`AgentCmd::TurnReady`]), its text carrying a line for each that
+    /// failed. With no sandbox, every file fails at once.
+    fn materialize(&mut self, turn: TurnId, mut input: TurnInput) -> bool {
+        if self.brain.turn() == Some(&turn) {
+            return self.step(Input::RunTurn { turn, input }); // the same turn again: a no-op
+        }
+        let files = std::mem::take(&mut input.files);
+        if self.agent.hands.is_none() {
+            input.text = crate::files::with_lines(&input.text, &crate::files::no_sandbox_lines(&files));
+            return self.step(Input::RunTurn { turn, input });
+        }
+        let cancel = self.agent.cancel.child_token();
+        self.materializing = Some(cancel.clone());
+        let (agent, cfg) = (self.agent.clone(), self.rt.cfg.clone());
+        tokio::spawn(async move {
+            let lines = crate::files::deliver(&cfg, &agent, &files, &cancel).await;
+            input.text = crate::files::with_lines(&input.text, &lines);
+            agent.command(AgentCmd::TurnReady { turn, input });
+        });
+        false
+    }
+
+    /// Apply the commands held behind a turn that was materializing, until another one is.
+    fn release_held(&mut self) -> bool {
+        while self.materializing.is_none() {
+            let Some(c) = self.held.pop_front() else { break };
+            if self.handle(c) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Feed the brain, mirror its turn into the shared state hooks and tool calls read, then apply
@@ -762,12 +826,16 @@ mod tests {
     }
 
     fn bare_actor() -> Bare {
+        bare_actor_with(None)
+    }
+
+    fn bare_actor_with(hands: Option<nest_protocol::control::HandsBinding>) -> Bare {
         use nest_protocol::control::SystemPrompt;
         use nest_protocol::model::AgentId;
         let rt = Runtime::new(crate::Config::default());
         let (cmd_tx, cmds) = mpsc::unbounded_channel();
         let (out_tx, out) = mpsc::unbounded_channel();
-        let agent = Agent::new(AgentId("agt_t".into()), nest_protocol::model::Epoch(1), std::env::temp_dir(), None, vec![], 0, cmd_tx, out_tx);
+        let agent = Agent::new(AgentId("agt_t".into()), nest_protocol::model::Epoch(1), std::env::temp_dir(), hands, vec![], 0, cmd_tx, out_tx);
         assert!(rt.register(agent.clone(), rt.fence_gen()).is_ok());
         let (stdin_tx, stdin) = mpsc::channel(STDIN_QUEUE);
         let launch = LaunchConfig { model: None, effort: None, builtin_tools: vec![], system_prompt: SystemPrompt::Append { text: String::new() } };
@@ -838,7 +906,104 @@ mod tests {
     fn run_turn(id: &str) -> AgentCmd {
         use nest_protocol::control::TurnInput;
         use nest_protocol::model::{TurnId, TurnInputKind};
-        AgentCmd::RunTurn { turn: TurnId(id.into()), input: TurnInput { kind: TurnInputKind::User, text: format!("go {id}") } }
+        AgentCmd::RunTurn { turn: TurnId(id.into()), input: TurnInput { kind: TurnInputKind::User, text: format!("go {id}"), files: vec![] } }
+    }
+
+    fn delivery(id: &str, url: &str) -> nest_protocol::control::FileDelivery {
+        nest_protocol::control::FileDelivery {
+            file: nest_protocol::control::FileRef {
+                id: nest_protocol::model::FileId(id.into()),
+                name: "a.pdf".into(),
+                size: 3,
+                media_type: None,
+                sha256: nest_hands_client::sha256_hex(b"abc"),
+            },
+            url: url.into(),
+            path: format!("~/uploads/{id}/a.pdf"),
+        }
+    }
+
+    fn inbox_turn(id: &str, files: Vec<nest_protocol::control::FileDelivery>) -> AgentCmd {
+        use nest_protocol::model::{TurnId, TurnInputKind};
+        AgentCmd::RunTurn { turn: TurnId(id.into()), input: TurnInput { kind: TurnInputKind::Inbox, text: format!("Message from user: {id}"), files } }
+    }
+
+    /// An inbox turn's files with no sandbox: the turn starts at once, its text saying why each
+    /// isn't there. An inbox message's, handed out by a hook, say the same.
+    #[tokio::test]
+    async fn with_no_sandbox_a_turns_and_a_messages_files_are_lines() {
+        let mut b = bare_actor();
+        b.actor.handle(inbox_turn("t1", vec![delivery("fil_a", "http://127.0.0.1:1/a")]));
+        assert_eq!(b.written(), ["Message from user: t1\n[file] a.pdf: couldn't be put in your sandbox (this agent has no sandbox)"]);
+        let mut m = msg("m1");
+        m.files = vec![delivery("fil_b", "http://127.0.0.1:1/b")];
+        b.actor.agent.set_cache(cache(vec![m], 1));
+        let o = b.hook(json!({"hook_event_name": "PostToolUse", "tool_name": "mcp__nest__Bash"})).await;
+        match o.hook_specific_output {
+            Some(nest_protocol::host::hook::HookSpecificOutput::PostToolUse { additional_context: Some(c) }) => {
+                assert!(c.contains("also m1\n[file] a.pdf: couldn't be put in your sandbox (this agent has no sandbox)"), "{c}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An inbox turn with files starts only once they are in the sandbox; an interrupt that comes
+    /// meanwhile stops the download, and is applied after the turn has started, never before it.
+    #[tokio::test]
+    async fn a_turns_files_go_in_first_and_an_interrupt_waits_for_the_turn() {
+        use crate::test_support::FakeGuest;
+        use crate::test_support::gateway::TestGateway;
+        use nest_protocol::control::HandsBinding;
+        use nest_protocol::model::SandboxId;
+        let gw = TestGateway::start().await;
+        let guest = FakeGuest::start().await;
+        gw.add_sandbox_with("sbx_t", 4, &guest.path, &["agt_t"], &[nest_protocol::guest::CAP_FILE_TRANSFER]);
+        // A blob server: `/a` answers at once, `/slow` never.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    if String::from_utf8_lossy(&buf[..n]).contains("GET /slow") {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\nconnection: close\r\n\r\nabc").await;
+                });
+            }
+        });
+        let mut b = bare_actor_with(Some(HandsBinding { sandbox: SandboxId("sbx_t".into()), epoch: None }));
+        b.actor.agent.set_hands_target(gw.target("sbx_t", 4, "agt_t"));
+        b.actor.step(Input::InterruptSupported(true));
+        let soon = Duration::from_secs(10);
+
+        b.actor.handle(inbox_turn("t1", vec![delivery("fil_a", &format!("{base}/a"))]));
+        assert!(b.written().is_empty(), "the turn waits for its files");
+        let ready = tokio::time::timeout(soon, b.cmds.recv()).await.expect("the files were put").unwrap();
+        b.actor.handle(ready);
+        assert_eq!(b.written(), ["Message from user: t1"], "nothing failed: no line");
+        assert_eq!(guest.file("~/uploads/fil_a/a.pdf").await.as_deref(), Some(&b"abc"[..]));
+        b.actor.handle(AgentCmd::Line(result_line()));
+
+        b.events();
+        b.actor.handle(inbox_turn("t2", vec![delivery("fil_s", &format!("{base}/slow"))]));
+        b.actor.handle(AgentCmd::Interrupt { turn: None });
+        assert!(b.written().is_empty() && b.events().is_empty(), "the interrupt overtook its turn");
+        let at = std::time::Instant::now();
+        let ready = tokio::time::timeout(soon, b.cmds.recv()).await.expect("the interrupt ended the download").unwrap();
+        assert!(at.elapsed() < Duration::from_secs(5), "took {:?}", at.elapsed());
+        b.actor.handle(ready);
+        let t2 = Some("t2".to_string());
+        assert_eq!(b.events()[..2], [(t2.clone(), "turn_started"), (t2, "working")]);
+        let mut written = Vec::new();
+        while let Ok(line) = b.stdin.try_recv() {
+            written.push(serde_json::from_slice::<serde_json::Value>(&line).unwrap());
+        }
+        assert_eq!(written.len(), 2, "the turn, then the interrupt: {written:?}");
+        assert_eq!(written[0]["message"]["content"][0]["text"], "Message from user: t2\n[file] a.pdf: couldn't be put in your sandbox (interrupted)");
+        assert_eq!(written[1]["type"], "control_request", "{written:?}");
     }
 
     /// R3 and R4: stdin carries exactly one user message per turn. An inbox message never goes to

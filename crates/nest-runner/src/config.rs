@@ -44,6 +44,12 @@ pub struct Config {
     /// How long a `PreToolUse` hook waits for AgentDO's `approval_check` answer: well inside the
     /// 8 s `nest hook` gives the runner (Claude Code gives the hook 10 s).
     pub approval_check_timeout: Duration,
+    /// One sandbox file's transfer: reading it out of the sandbox (`publish_file`), or putting an
+    /// inbox file in (the download and the put). 25 MiB at a slow 1 MiB/s fits.
+    pub file_timeout: Duration,
+    /// How long `publish_file` waits for AgentDO's `file_uploaded` (25 MiB over the session
+    /// channel, a reconnect's restart, and R2's put).
+    pub file_upload_timeout: Duration,
 }
 
 impl Default for Config {
@@ -66,6 +72,8 @@ impl Default for Config {
             session_open_timeout: Duration::from_secs(10),
             spool_interval: Duration::from_secs(5),
             approval_check_timeout: Duration::from_secs(5),
+            file_timeout: Duration::from_secs(120),
+            file_upload_timeout: Duration::from_secs(300),
         }
     }
 }

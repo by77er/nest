@@ -155,7 +155,7 @@ async fn a_brain_with_full_stdin_is_still_killed() {
     wait_for(&e.rt, "brain", || pids(e.dir.path()).len() == 1).await;
     let a = e.rt.agent(&id).unwrap();
     for i in 0..4 {
-        a.command(AgentCmd::RunTurn { turn: TurnId(format!("trn_{i}")), input: TurnInput { kind: TurnInputKind::User, text: "x".repeat(1 << 20) } });
+        a.command(AgentCmd::RunTurn { turn: TurnId(format!("trn_{i}")), input: TurnInput { kind: TurnInputKind::User, text: "x".repeat(1 << 20), files: vec![] } });
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     nest_runner::supervisor::handle(&e.rt, RunnerCommand::Fence { agents: vec![], reason: "test".into() });

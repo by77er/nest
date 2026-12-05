@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nest_protocol::control::{AgentCache, ApprovalOutcome, HandsBinding, HandsOutcome, InboxMessage, ToolDef, ToolOutcome, TurnInput};
+use nest_protocol::control::{AgentCache, ApprovalOutcome, FileUploadOutcome, HandsBinding, HandsOutcome, InboxMessage, ToolDef, ToolOutcome, TurnInput};
 use nest_protocol::gateway::HandsTarget;
 use nest_protocol::host::Secret;
 use nest_protocol::host::mcp::ToolCallResult;
@@ -204,6 +204,21 @@ impl Drop for PendingResolve<'_> {
     }
 }
 
+/// Removes a `file_upload` from the pending map, and from the session's queue, when its waiter
+/// goes away (an answer, a timeout, a cancelled call).
+struct PendingUpload<'a> {
+    agent: &'a Agent,
+    req: RequestId,
+}
+
+impl Drop for PendingUpload<'_> {
+    fn drop(&mut self) {
+        if self.agent.pending_uploads.lock().unwrap().remove(&self.req).is_some() {
+            self.agent.send_out(Outbound::ForgetUpload(self.req.clone()));
+        }
+    }
+}
+
 /// Removes an `approval_check` from the pending map when its waiter goes away.
 struct PendingCheck<'a> {
     agent: &'a Agent,
@@ -226,6 +241,9 @@ fn parent_pid(pid: i32) -> Option<i32> {
 #[derive(Debug)]
 pub enum AgentCmd {
     RunTurn { turn: TurnId, input: TurnInput },
+    /// A turn whose files are done ([`crate::files::deliver`]): its text carries a line for each
+    /// that failed, and it starts now.
+    TurnReady { turn: TurnId, input: TurnInput },
     Inbox(InboxMessage),
     /// AgentDO's `interrupt`, for `turn` (`None`: whatever runs).
     Interrupt { turn: Option<TurnId> },
@@ -259,9 +277,30 @@ pub enum Outbound {
     Reconnect,
     /// A platform tool call timed out: never (re)send it.
     AbandonCall(CallId),
+    /// `file_upload`: send this file to AgentDO in chunks, restarting from offset 0 after a
+    /// reconnect. Answered through [`Agent::resolve_upload`].
+    FileUpload(Arc<Upload>),
+    /// The upload's waiter is gone: stop sending it.
+    ForgetUpload(RequestId),
     /// Flush and close.
     Close,
 }
+
+/// A file on its way to AgentDO (`publish_file`). `call` is the dedup key AgentDO keeps across
+/// a restarted upload.
+#[derive(Debug)]
+pub struct Upload {
+    pub request: RequestId,
+    pub call: CallId,
+    pub name: String,
+    pub media_type: Option<String>,
+    pub sha256: String,
+    pub data: Vec<u8>,
+}
+
+/// AgentDO did not answer a `file_upload` in time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadTimeout;
 
 /// AgentDO did not answer `hands_resolve` in time (or the session channel was down).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,6 +368,11 @@ pub struct Agent {
     /// (`approval_check`) instead of escalated. Kept across a disconnect (a check made meanwhile
     /// waits for the next connection, which decides whether it is sent).
     pub rule_approvals: AtomicBool,
+    /// The last `hello_ack` said `files`: AgentDO takes `file_upload`, so `publish_file` is listed
+    /// (for an agent with hands). Kept across a disconnect, like `rule_approvals`.
+    pub files_accepted: AtomicBool,
+    /// `file_upload`s waiting for AgentDO's `file_uploaded`.
+    pub pending_uploads: Mutex<HashMap<RequestId, oneshot::Sender<FileUploadOutcome>>>,
     /// Held while one caller resolves the target, so N parallel first calls send one
     /// `hands_resolve` and the rest find the cached target.
     pub resolve_gate: tokio::sync::Mutex<()>,
@@ -374,6 +418,8 @@ impl Agent {
             pending_resolves: Mutex::new(HashMap::new()),
             pending_checks: Mutex::new(HashMap::new()),
             rule_approvals: AtomicBool::new(false),
+            files_accepted: AtomicBool::new(false),
+            pending_uploads: Mutex::new(HashMap::new()),
             resolve_gate: tokio::sync::Mutex::new(()),
             hands_cancel: Mutex::new(CancellationToken::new()),
             tools_gen: tokio::sync::watch::Sender::new(0),
@@ -568,6 +614,49 @@ impl Agent {
             }
             None => tracing::debug!(agent = %self.id, request = %req.0, "approval_checked for a request nobody awaits"),
         }
+    }
+
+    /// Record what the latest `hello_ack` said of `files`; a change tells every `nest mcp`
+    /// connection to list again (`publish_file` comes or goes).
+    pub fn set_files_accepted(&self, files: bool) {
+        if self.files_accepted.swap(files, Ordering::SeqCst) != files {
+            self.tools_changed();
+        }
+    }
+
+    /// Whether AgentDO takes `file_upload` (its last `hello_ack`).
+    pub fn accepts_files(&self) -> bool {
+        self.files_accepted.load(Ordering::SeqCst)
+    }
+
+    /// Send a file to AgentDO and wait for its `file_uploaded`. Dropping the future (a cancelled
+    /// call) stops the upload, and a late answer is ignored.
+    pub async fn upload_file(&self, upload: Arc<Upload>, timeout: Duration) -> Result<FileUploadOutcome, UploadTimeout> {
+        let req = upload.request.clone();
+        let (tx, rx) = oneshot::channel();
+        self.pending_uploads.lock().unwrap().insert(req.clone(), tx);
+        let _guard = PendingUpload { agent: self, req };
+        self.send_out(Outbound::FileUpload(upload));
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(outcome)) => Ok(outcome),
+            _ => Err(UploadTimeout),
+        }
+    }
+
+    /// `file_uploaded` arrived, or the session answers for AgentDO (one that stopped taking files).
+    /// An id nobody waits for is ignored.
+    pub fn resolve_upload(&self, req: &RequestId, outcome: FileUploadOutcome) {
+        match self.pending_uploads.lock().unwrap().remove(req) {
+            Some(tx) => {
+                let _ = tx.send(outcome);
+            }
+            None => tracing::debug!(agent = %self.id, request = %req.0, "file_uploaded for a request nobody awaits"),
+        }
+    }
+
+    /// Whether a `file_upload` still has a waiter (the session drops one that hasn't).
+    pub fn awaits_upload(&self, req: &RequestId) -> bool {
+        self.pending_uploads.lock().unwrap().contains_key(req)
     }
 
     /// Current platform tool list from AgentDO (falls back to the last one received).

@@ -7,8 +7,10 @@
 //! - At `Stop`, as `decision: block`, up to `max_stop_continuations` per stop chain.
 //! - Only while a turn takes inbox ([`crate::brain::Brain::takes_inbox`]). A message the running
 //!   turn never handed out stays unconfirmed, and AgentDO queues it again when the turn completes.
+//! - A message with files only once they are in the sandbox, or have failed ([`crate::files`]);
+//!   it then carries a line for each file that failed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use nest_protocol::control::{AgentCache, InboxMessage};
 use nest_protocol::model::MessageId;
@@ -19,6 +21,9 @@ pub struct InboxMirror {
     open: bool,
     delivered: HashSet<MessageId>,
     stop_continuations: u32,
+    /// Messages whose files were started on their way into the sandbox: `None` while on their
+    /// way, then the lines to add (one per file that failed).
+    files: HashMap<MessageId, Option<Vec<String>>>,
 }
 
 impl InboxMirror {
@@ -40,7 +45,7 @@ impl InboxMirror {
             .into_iter()
             .flat_map(|c| &c.inbox)
             .filter(|m| !m.interrupt && !self.delivered.contains(&m.id))
-            .cloned()
+            .filter_map(|m| self.with_files(m))
             .collect();
         self.delivered.extend(pending.iter().map(|m| m.id.clone()));
         pending
@@ -63,6 +68,34 @@ impl InboxMirror {
         out
     }
 
+    /// `m` as the model reads it: with no files, as it is; with files, once they are done, with a
+    /// line for each that failed; `None` while they are on their way (or not started).
+    fn with_files(&self, m: &InboxMessage) -> Option<InboxMessage> {
+        if m.files.is_empty() {
+            return Some(m.clone());
+        }
+        let lines = self.files.get(&m.id)?.as_ref()?;
+        Some(InboxMessage { text: crate::files::with_lines(&m.text, lines), files: vec![], ..m.clone() })
+    }
+
+    /// The cache's messages whose files haven't been started, now marked started; done entries of
+    /// messages the cache no longer holds are forgotten.
+    pub fn files_to_start(&mut self, cache: Option<&AgentCache>) -> Vec<InboxMessage> {
+        let inbox: Vec<&InboxMessage> = cache.into_iter().flat_map(|c| &c.inbox).collect();
+        self.files.retain(|id, done| done.is_none() || inbox.iter().any(|m| &m.id == id));
+        let start: Vec<InboxMessage> =
+            inbox.into_iter().filter(|m| !m.files.is_empty() && !self.files.contains_key(&m.id)).cloned().collect();
+        for m in &start {
+            self.files.insert(m.id.clone(), None);
+        }
+        start
+    }
+
+    /// A message's files are done: `lines` say which failed and why.
+    pub fn files_done(&mut self, id: &MessageId, lines: Vec<String>) {
+        self.files.insert(id.clone(), Some(lines));
+    }
+
     /// The hook's answer never reached Claude Code: those messages are pending again.
     pub fn release(&mut self, ids: &[MessageId]) {
         for id in ids {
@@ -83,6 +116,43 @@ pub fn render(messages: &[InboxMessage]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A message with files is held back until they are done, then handed out once, with the
+    /// lines for the files that failed; one without files isn't held up by it.
+    #[test]
+    fn a_message_with_files_goes_out_once_they_are_done() {
+        let mut m = InboxMirror::default();
+        m.set_open(true);
+        let mut c = cache(&["m1", "m2"]);
+        c.inbox[0].files = vec![delivery("fil_1")];
+        assert_eq!(ids(&m.take(Some(&c))), ["m2"], "m1's files haven't started");
+        assert_eq!(ids(&m.files_to_start(Some(&c))), ["m1"]);
+        assert!(m.files_to_start(Some(&c)).is_empty(), "started once");
+        assert!(m.take(Some(&c)).is_empty(), "still on their way");
+        m.files_done(&MessageId("m1".into()), vec!["[file] a.txt: couldn't be put in your sandbox (gone)".into()]);
+        let out = m.take(Some(&c));
+        assert_eq!(ids(&out), ["m1"]);
+        assert_eq!(out[0].text, "hello m1\n[file] a.txt: couldn't be put in your sandbox (gone)");
+        assert!(out[0].files.is_empty());
+        assert!(m.take(Some(&c)).is_empty());
+        // Gone from the cache: forgotten.
+        m.files_to_start(Some(&cache(&[])));
+        assert!(m.files.is_empty());
+    }
+
+    fn delivery(id: &str) -> nest_protocol::control::FileDelivery {
+        nest_protocol::control::FileDelivery {
+            file: nest_protocol::control::FileRef {
+                id: nest_protocol::model::FileId(id.into()),
+                name: "a.txt".into(),
+                size: 1,
+                media_type: None,
+                sha256: "00".into(),
+            },
+            url: "http://127.0.0.1:1/x".into(),
+            path: format!("~/uploads/{id}/a.txt"),
+        }
+    }
 
     fn cache(ids: &[&str]) -> AgentCache {
         let inbox = ids

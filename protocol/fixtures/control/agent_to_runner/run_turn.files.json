@@ -1,0 +1,20 @@
+{
+  "type": "run_turn",
+  "seq": 13,
+  "turn": "trn_01jb7t0c",
+  "input": {
+    "kind": "inbox",
+    "text": "Message from user: Here's the brief.\n[file] brief.pdf (47.1 KiB) → ~/uploads/fil_01jbd3c4r1/brief.pdf",
+    "files": [
+      {
+        "id": "fil_01jbd3c4r1",
+        "name": "brief.pdf",
+        "size": 48213,
+        "media_type": "application/pdf",
+        "sha256": "7dccdd3bc29f50cf87f451aebaa253326ca8208a67bf4628e3b53499d05eac43",
+        "url": "https://nest.example.dev/v1/blobs/files/agt_01jb7n0w1e/fil_01jbd3c4r1?exp=1760274000000&sig=Zm9vYmFy",
+        "path": "~/uploads/fil_01jbd3c4r1/brief.pdf"
+      }
+    ]
+  }
+}

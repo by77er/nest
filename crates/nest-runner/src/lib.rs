@@ -14,6 +14,7 @@
 pub mod agent;
 pub mod brain;
 pub mod config;
+pub mod files;
 pub mod framing;
 pub mod hands;
 pub mod hooks;

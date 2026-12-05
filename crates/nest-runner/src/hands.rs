@@ -9,9 +9,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nest_hands_client::{HandsConn, NOT_READY_RETRY, Next, OpenError, OpenOptions, RecvError, Wait, guest_error_next};
+use nest_hands_client::{
+    FileError, FileGot, FileMeta, GUEST_TOO_OLD, HandsConn, NOT_READY_RETRY, Next, OpenError, OpenOptions, RecvError, Wait, guest_error_next,
+};
 use nest_protocol::gateway::HandsTarget;
-use nest_protocol::guest::{HandsCancel, HandsOp, HandsRequest, HandsResponse, HandsResult, ToolContent};
+use nest_protocol::guest::{FileGetInput, FilePutInput, HandsCancel, HandsOp, HandsRequest, HandsResponse, HandsResult, ToolContent};
 use nest_protocol::host::mcp::{McpContent, ToolCallResult};
 use nest_protocol::model::{Epoch, ErrorBody};
 use serde_json::Value;
@@ -285,6 +287,129 @@ async fn exchange(agent: &Arc<Agent>, conn: &mut HandsConn, generation: u64, can
         }
     };
     Exchange::Done(outcome)
+}
+
+/// A file op the runner sends itself (never the model): `FileGet` whole, `FileGet` up to its
+/// `file_meta` only (what is at a path), or `FilePut` with no clobbering.
+#[derive(Clone, Copy, Debug)]
+pub enum FileCall<'a> {
+    Get { path: &'a str, max_bytes: u64 },
+    Stat { path: &'a str, max_bytes: u64 },
+    Put { path: &'a str, data: &'a [u8], sha256: &'a str },
+}
+
+#[derive(Debug)]
+pub enum FileDone {
+    Got(FileGot),
+    Meta(FileMeta),
+    Put,
+}
+
+/// Why a [`FileCall`] failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileFailure {
+    /// The guest's `is_error` result, in its words (a missing file, one too big, an existing file
+    /// under no-clobber, a digest mismatch).
+    Refused(String),
+    /// Anything else: no hands now, a guest too old to transfer files, a broken connection, a
+    /// timeout, an interrupt.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for FileFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FileFailure::Refused(m) | FileFailure::Unavailable(m) => f.write_str(m),
+        }
+    }
+}
+
+/// One file op through the agent's hands, with the setup policy of a model tool's call (resolve,
+/// `busy` and the pause budgets, one re-resolve) and the guest's `busy` retried the same way. Sent
+/// only to a guest advertising `file_transfer` (else [`GUEST_TOO_OLD`]); the transfer itself is
+/// bounded by `transfer`. The caller has checked that the agent has hands.
+pub async fn file_call(
+    agent: &Arc<Agent>,
+    call: FileCall<'_>,
+    cancel: &CancellationToken,
+    budgets: &Budgets,
+    transfer: Duration,
+) -> Result<FileDone, FileFailure> {
+    let mut retries = Retries { re_resolved: false, busy_since: None, paused_seen: false };
+    let op = match call {
+        FileCall::Get { path, max_bytes } | FileCall::Stat { path, max_bytes } => {
+            HandsOp::FileGet(FileGetInput { file_path: path.into(), max_bytes })
+        }
+        FileCall::Put { path, data, sha256 } => {
+            HandsOp::FilePut(FilePutInput { file_path: path.into(), size: data.len() as u64, sha256: sha256.into(), no_clobber: true })
+        }
+    };
+    let call_id = format!("hf_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    loop {
+        let (mut conn, epoch, generation) = connect(agent, cancel, budgets, &mut retries)
+            .await
+            .map_err(|r| FileFailure::Unavailable(result_message(&r)))?;
+        if !conn.supports_file_transfer() {
+            tokio::spawn(conn.close());
+            return Err(FileFailure::Unavailable(GUEST_TOO_OLD.into()));
+        }
+        let req = HandsRequest { protocol_version: conn.guest().protocol_version, call_id: call_id.clone(), agent_id: agent.id.clone(), epoch, op: op.clone() };
+        let outcome = {
+            let run = async {
+                match call {
+                    FileCall::Get { .. } => conn.file_get(&req).await.map(FileDone::Got),
+                    FileCall::Stat { .. } => conn.file_stat(&req).await.map(FileDone::Meta),
+                    FileCall::Put { data, .. } => match conn.file_put(&req, data).await {
+                        Ok(r) if r.is_error => Err(FileError::Failed(r)),
+                        Ok(_) => Ok(FileDone::Put),
+                        Err(e) => Err(e),
+                    },
+                }
+            };
+            tokio::select! {
+                r = tokio::time::timeout(transfer, run) => r,
+                _ = cancel.cancelled() => Ok(Err(FileError::Protocol("interrupted".into()))),
+            }
+        };
+        // Hanging up is the cancel: a transfer cut off leaves nothing half-written.
+        tokio::spawn(conn.close());
+        let error = match outcome {
+            Err(_) => return Err(FileFailure::Unavailable(format!("the transfer took longer than {}s", transfer.as_secs()))),
+            Ok(Ok(done)) => return Ok(done),
+            Ok(Err(e)) => e,
+        };
+        if cancel.is_cancelled() {
+            return Err(FileFailure::Unavailable("interrupted".into()));
+        }
+        match error {
+            FileError::Failed(r) => return Err(FileFailure::Refused(nest_hands_client::result_text(&r))),
+            FileError::Guest(e) => match guest_error_next(&e) {
+                Next::RetrySame { after, .. } => {
+                    busy_wait(&mut retries, after, Wait::Busy, budgets, cancel, &e.message).await.map_err(|r| FileFailure::Unavailable(result_message(&r)))?;
+                }
+                _ => return Err(FileFailure::Unavailable(format!("{}: {}", e.code, e.message))),
+            },
+            FileError::Unsupported => return Err(FileFailure::Unavailable(GUEST_TOO_OLD.into())),
+            FileError::Recv(RecvError::Closed(c)) if c.is_moved() || c.is_unauthorized() => {
+                agent.drop_target_if(generation);
+                return Err(FileFailure::Unavailable(format!("the sandbox's gateway ended the transfer ({c})")));
+            }
+            other => return Err(FileFailure::Unavailable(other.to_string())),
+        }
+    }
+}
+
+/// The text of a result (what an error result says).
+pub fn result_message(r: &ToolCallResult) -> String {
+    let parts: Vec<&str> = r
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            McpContent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    parts.join(" ")
 }
 
 /// After the request frame went out, losing the connection says nothing about the command.
