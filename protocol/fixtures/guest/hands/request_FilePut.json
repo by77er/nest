@@ -1,0 +1,13 @@
+{
+  "protocol_version": 1,
+  "call_id": "toolu_01K",
+  "agent_id": "agt_01JB8Z3K7Q2M",
+  "epoch": 7,
+  "op": {
+    "tool": "FilePut",
+    "file_path": "~/uploads/fil_01jbd2k9m4/scores.csv",
+    "size": 17,
+    "sha256": "4c3112a7d52e18ec638d29481f18603c4bf5658d087a9838a6da76530ca2d85c",
+    "no_clobber": true
+  }
+}

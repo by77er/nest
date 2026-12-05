@@ -28,6 +28,13 @@ pub const PORT_HANDS: u32 = 1025;
 /// Ingress: previews, `nest port-forward`, terminal PTYs.
 pub const PORT_INGRESS: u32 = 10000;
 
+/// Capability a guest advertises in `hello` when it serves [`HandsOp::FileGet`] and
+/// [`HandsOp::FilePut`]. A host sends them only to a guest advertising it.
+pub const CAP_FILE_TRANSFER: &str = "file_transfer";
+/// Largest payload of one `DATA` frame carrying file bytes on a hands connection
+/// ([`HandsOp::FileGet`], [`HandsOp::FilePut`]).
+pub const FILE_DATA_FRAME_MAX: usize = 1 << 20;
+
 /// Unix socket inside the guest where the `nest` CLI reaches the guest agent (same framing,
 /// [`CliRequest`] → [`CliResponse`]).
 pub const GUEST_CLI_SOCKET: &str = "/run/nest/guest.sock";
@@ -543,8 +550,9 @@ pub enum CliResult {
 // Hands RPC (port 1025): one connection per call
 // ---------------------------------------------------------------------------------------------
 
-/// First (and only) host frame on a hands connection, except an optional later
-/// [`HandsCancel`]. Closing the connection before the result also cancels.
+/// First host frame on a hands connection. After it the host sends only an optional
+/// [`HandsCancel`], except that a [`HandsOp::FilePut`] request is followed by the file's bytes in
+/// `DATA` frames. Closing the connection before the result also cancels.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HandsRequest {
     pub protocol_version: u32,
@@ -576,6 +584,12 @@ pub enum HandsOp {
     Edit(EditInput),
     Glob(GlobInput),
     Grep(GrepInput),
+    /// Not a model tool (never in [`HANDS_TOOLS`]): the runner moves a file out of the sandbox.
+    /// Sent only to a guest advertising [`CAP_FILE_TRANSFER`].
+    FileGet(FileGetInput),
+    /// Not a model tool (never in [`HANDS_TOOLS`]): the runner puts a file into the sandbox.
+    /// Sent only to a guest advertising [`CAP_FILE_TRANSFER`].
+    FilePut(FilePutInput),
 }
 
 impl HandsOp {
@@ -589,6 +603,8 @@ impl HandsOp {
             HandsOp::Edit(_) => "Edit",
             HandsOp::Glob(_) => "Glob",
             HandsOp::Grep(_) => "Grep",
+            HandsOp::FileGet(_) => "FileGet",
+            HandsOp::FilePut(_) => "FilePut",
         }
     }
 }
@@ -699,8 +715,41 @@ pub struct GrepInput {
     pub offset: Option<u32>,
 }
 
+/// Read a file out of the sandbox. The guest answers `file_meta`, then `DATA` frames (each at most
+/// [`FILE_DATA_FRAME_MAX`] bytes) totalling its `size`, then `result` with
+/// [`HandsDetail::FileGet`]. Over `max_bytes`, or not a regular file: an `is_error` result and no
+/// `file_meta`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileGetInput {
+    /// Absolute, or `~/`-prefixed (the sandbox user's home). Symlinks are followed; the target
+    /// must be a regular file. Read as the sandbox user, outside the Read ledger.
+    pub file_path: String,
+    pub max_bytes: u64,
+}
+
+/// Write a file into the sandbox. After this request the host sends `DATA` frames (each at most
+/// [`FILE_DATA_FRAME_MAX`] bytes) totalling exactly `size`; the guest then answers `result` with
+/// [`HandsDetail::FilePut`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePutInput {
+    /// Absolute, or `~/`-prefixed. Missing parent directories are created, owned by the sandbox
+    /// user; the file is written to a temporary file, checked and renamed into place.
+    pub file_path: String,
+    pub size: u64,
+    /// Lowercase hex SHA-256 of the bytes; a mismatch is an `is_error` result and nothing is written.
+    pub sha256: String,
+    /// An existing file at `file_path` is an `is_error` result. Absent means `true`.
+    #[serde(default = "default_true")]
+    pub no_clobber: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Guest → host frames on a hands connection: optional `started`, then exactly one of
-/// `result` / `error`, then the guest closes.
+/// `result` / `error`, then the guest closes. A [`HandsOp::FileGet`] sends `file_meta` and the
+/// file's `DATA` frames before its `result`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HandsResponse {
@@ -711,6 +760,17 @@ pub enum HandsResponse {
     /// The call could not be executed (protocol, epoch, unknown agent). Not shown to the model
     /// verbatim; the runner maps it to an MCP error.
     Error { call_id: String, error: ErrorBody },
+    /// [`HandsOp::FileGet`]: the file's size and digest, before its `DATA` frames. The host checks
+    /// what it receives against both (the file may change while it is read).
+    FileMeta {
+        call_id: String,
+        size: u64,
+        /// Lowercase hex SHA-256.
+        sha256: String,
+        /// Sniffed from the content (png, jpeg, gif, webp, pdf); absent otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_type: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -769,6 +829,10 @@ pub enum HandsDetail {
     },
     Glob { num_files: u32, truncated: bool },
     Grep { num_entries: u32, truncated: bool },
+    /// `path`: the absolute path read (`~` expanded). `size`: the bytes sent; 0 with `is_error`.
+    FileGet { path: String, size: u64 },
+    /// `path`: the absolute path written (`~` expanded). `size`: the bytes written; 0 with `is_error`.
+    FilePut { path: String, size: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -879,10 +943,14 @@ pub const CONTROL_TYPES: &[&str] = &[
     "hello", "ports", "cli", "task_exited", "configure", "agent_attach", "agent_detach", "resume",
     "prepare_snapshot", "thaw", "health", "cli_result", "ok", "resume_done", "health_report", "error",
 ];
-/// Every [`HandsOp`] tool. Each has `protocol/fixtures/guest/hands/request_<Tool>.json`.
+/// Every model-facing [`HandsOp`] tool: the hands tools the runner serves from
+/// `hands-tools.json`. Each has `protocol/fixtures/guest/hands/request_<Tool>.json`.
 pub const HANDS_TOOLS: &[&str] = &["Bash", "TaskOutput", "TaskStop", "Read", "Write", "Edit", "Glob", "Grep"];
+/// The [`HandsOp`]s only the runner sends ([`CAP_FILE_TRANSFER`]), never offered to the model.
+/// Each has `protocol/fixtures/guest/hands/request_<Op>.json`.
+pub const HANDS_FILE_OPS: &[&str] = &["FileGet", "FilePut"];
 /// Every [`HandsResponse`] tag. Each has `protocol/fixtures/guest/hands/response_<tag>*.json`.
-pub const HANDS_RESPONSE_TYPES: &[&str] = &["started", "result", "error"];
+pub const HANDS_RESPONSE_TYPES: &[&str] = &["started", "result", "error", "file_meta"];
 /// Every [`CliCommand`]. Each has `protocol/fixtures/guest/cli/request_<command>.json`.
 pub const CLI_COMMANDS: &[&str] = &["notify", "emit", "ask", "expose", "whoami"];
 /// Every [`CliResult`] status. Each has `protocol/fixtures/guest/cli/response_<status>.json`.
@@ -964,9 +1032,20 @@ mod tests {
     fn hands_fixtures() {
         let reqs = roundtrip_dir::<HandsRequest>("hands", "request_");
         let seen = reqs.iter().map(|(_, r)| r.op.tool_name().to_string()).collect();
-        assert_covers(seen, HANDS_TOOLS, "hands requests");
+        let ops: Vec<&str> = HANDS_TOOLS.iter().chain(HANDS_FILE_OPS).copied().collect();
+        assert_covers(seen, &ops, "hands requests");
         let resps = roundtrip_dir::<HandsResponse>("hands", "response_");
         assert_covers(resps.iter().map(|(_, r)| tag_of(r, "type")).collect(), HANDS_RESPONSE_TYPES, "hands responses");
+        let details = resps
+            .iter()
+            .filter_map(|(_, r)| match r {
+                HandsResponse::Result { result, .. } => Some(tag_of(&result.detail, "tool")),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        for op in HANDS_FILE_OPS {
+            assert!(details.contains(*op), "no response_result fixture with a {op} detail");
+        }
         let cancel = roundtrip_dir::<HandsCancel>("hands", "cancel");
         assert_eq!(cancel.len(), 1);
     }
@@ -987,6 +1066,22 @@ mod tests {
         assert_covers(resps.iter().map(|(_, r)| tag_of(r, "type")).collect(), INGRESS_RESPONSES, "ingress responses");
         let pty = roundtrip_dir::<PtyControl>("ingress", "pty_");
         assert_covers(pty.iter().map(|(_, r)| tag_of(r, "type")).collect(), PTY_CONTROLS, "pty controls");
+    }
+
+    /// `no_clobber` defaults to true: a request that omits it never overwrites.
+    #[test]
+    fn file_put_no_clobber_defaults_to_true() {
+        let op: HandsOp =
+            serde_json::from_value(serde_json::json!({"tool": "FilePut", "file_path": "~/a", "size": 0, "sha256": "e3"})).unwrap();
+        assert!(matches!(op, HandsOp::FilePut(FilePutInput { no_clobber: true, .. })));
+    }
+
+    /// The file ops are runner-only: never in the model's hands tools.
+    #[test]
+    fn file_ops_are_not_model_tools() {
+        for op in HANDS_FILE_OPS {
+            assert!(!HANDS_TOOLS.contains(op), "{op} must not be offered to the model");
+        }
     }
 
     #[test]

@@ -87,7 +87,7 @@ mod tests {
     fn cache(ids: &[&str]) -> AgentCache {
         let inbox = ids
             .iter()
-            .map(|id| InboxMessage { id: MessageId(id.to_string()), from: "user".into(), text: format!("hello {id}"), interrupt: false, ts_ms: 0 })
+            .map(|id| InboxMessage { id: MessageId(id.to_string()), from: "user".into(), text: format!("hello {id}"), interrupt: false, ts_ms: 0, files: vec![] })
             .collect();
         AgentCache { version: 1, rules: vec![], inbox, max_stop_continuations: 1 }
     }

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::gateway::{BindingKey, GuestInfo, HandsTarget};
 use crate::model::{
     AgentEvent, AgentId, AgentRole, AgentState, AskId, CallId, CommandId, CommitReason, Epoch,
-    ErrorBody, EgressPolicy, ForkMode, GenerationId, GenerationKind, GenerationRecord, HostId,
+    ErrorBody, EgressPolicy, FileId, ForkMode, GenerationId, GenerationKind, GenerationRecord, HostId,
     HostRole, InjectionSecret, ManifestHash, MessageId, RequestId, Resources, SandboxId,
     SandboxState, Seq, SessionId, SuspendMode, TimestampMs, TurnId, TurnInputKind, SandboxEvent,
     WorkstreamId,
@@ -756,6 +756,13 @@ pub struct EgressAuditRecord {
 // Session channel: agent runner <-> AgentDO
 // =================================================================================================
 
+/// Largest sandbox file the runner and AgentDO move (`file_upload`, `InboxMessage::files`).
+pub const MAX_FILE_BYTES: u64 = 25 << 20;
+/// Largest raw (decoded) `data_b64` of one `file_upload` chunk.
+pub const MAX_FILE_CHUNK_BYTES: usize = 1 << 20;
+/// Most files one inbox message carries.
+pub const MAX_INBOX_FILES: usize = 10;
+
 /// Agent runner → AgentDO (one WebSocket per active agent, opened after `agent_start`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -808,6 +815,27 @@ pub enum RunnerToAgent {
         /// against rules it has changed since, so a new `deny` wins over a check in flight.
         cache_version: u64,
     },
+    /// One chunk of a file the runner moves out of the sandbox (`publish_file`). Not reliable,
+    /// like `hands_resolve`: chunks go in order from offset 0, each at most
+    /// [`MAX_FILE_CHUNK_BYTES`] decoded, every chunk repeating the file's `name`, `size`,
+    /// `media_type` and `sha256`; `last` marks the final one. A reconnect restarts the upload
+    /// from offset 0 with the same `call`, and AgentDO answers a `call` that already produced a
+    /// file with that file. Answered by `file_uploaded` after the last chunk, or at the first
+    /// chunk it refuses. Sent only on a connection whose `hello_ack` has `files`.
+    FileUpload {
+        request: RequestId,
+        /// The runner's id for the publish (dedup key), stable across reconnects.
+        call: CallId,
+        name: String,
+        size: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_type: Option<String>,
+        /// Lowercase hex SHA-256 of the whole file.
+        sha256: String,
+        offset: u64,
+        data_b64: String,
+        last: bool,
+    },
     /// Cumulative ack of reliable `AgentToRunner` messages.
     Ack { up_to: Seq },
 }
@@ -836,6 +864,11 @@ pub struct RunnerHello {
     /// Absent (false) from runners of the previous release, which are never sent it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tools_changed: bool,
+    /// This runner reads [`InboxMessage::files`] (puts them in the sandbox) and may send
+    /// `file_upload`. Absent (false) from runners of the previous release, which are sent no
+    /// `files`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -864,6 +897,10 @@ pub enum AgentToRunner {
         /// previous release.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         rule_approvals: bool,
+        /// AgentDO accepts `file_upload` on this connection. Absent (false) from a control plane
+        /// of the previous release.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        files: bool,
     },
     SegmentAck { session: SessionId, durable_bytes: u64 },
     /// Start a turn (written to the harness stdin as a user message).
@@ -903,6 +940,8 @@ pub enum AgentToRunner {
     },
     /// Answer to `approval_check`.
     ApprovalChecked { request: RequestId, outcome: ApprovalOutcome },
+    /// Answer to `file_upload`: after its `last` chunk, or at the first chunk AgentDO refuses.
+    FileUploaded { request: RequestId, outcome: FileUploadOutcome },
     Ack { up_to: Seq },
     Error { error: ErrorBody },
 }
@@ -918,6 +957,41 @@ pub enum ApprovalOutcome {
     Pending { ask: AskId },
     /// Not decided (`stale_epoch`: not the current runner process or epoch): deny.
     Error { error: ErrorBody },
+}
+
+/// What a `file_upload` produced.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum FileUploadOutcome {
+    /// Stored (or stored already, for a repeated `call`).
+    Ok { file: FileRef },
+    /// Refused: `too_large` (over [`MAX_FILE_BYTES`]), `invalid_message` (a chunk out of order,
+    /// over [`MAX_FILE_CHUNK_BYTES`], or bytes not matching `size` / `sha256`), `stale_epoch`.
+    Error { error: ErrorBody },
+}
+
+/// A stored sandbox file (`files/<agent>/<id>` in R2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRef {
+    pub id: FileId,
+    /// Display name (a basename), never a path in the sandbox.
+    pub name: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    /// Lowercase hex SHA-256.
+    pub sha256: String,
+}
+
+/// A file delivered with an inbox message: where to fetch it and where to put it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDelivery {
+    #[serde(flatten)]
+    pub file: FileRef,
+    /// Worker-signed blob URL for the bytes, valid about an hour from when the message was sent.
+    pub url: String,
+    /// Where the runner puts the file in the sandbox (`~/uploads/<fil>/<name>`), chosen by AgentDO.
+    pub path: String,
 }
 
 /// What `hands_resolve` produced.
@@ -971,6 +1045,11 @@ pub struct InboxMessage {
     #[serde(default)]
     pub interrupt: bool,
     pub ts_ms: TimestampMs,
+    /// Files to put in the sandbox before the message reaches the model (at most
+    /// [`MAX_INBOX_FILES`]). Sent only to a runner whose hello had `files`; `text` already has a
+    /// line for each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileDelivery>,
 }
 
 /// Everything the runner needs to answer `PreToolUse`, `PermissionRequest` and `Stop` locally.
@@ -1164,11 +1243,13 @@ mod tests {
             RunnerToAgent::HandsResolve { .. } => "hands_resolve",
             RunnerToAgent::CancelCall { .. } => "cancel_call",
             RunnerToAgent::ApprovalCheck { .. } => "approval_check",
+            RunnerToAgent::FileUpload { .. } => "file_upload",
             RunnerToAgent::Ack { .. } => "ack",
         }
     }
     const RUNNER_TO_AGENT: &[&str] = &[
-        "hello", "segment", "events", "tool_call", "tools_list_request", "hands_resolve", "cancel_call", "approval_check", "ack",
+        "hello", "segment", "events", "tool_call", "tools_list_request", "hands_resolve", "cancel_call", "approval_check",
+        "file_upload", "ack",
     ];
 
     fn agent_to_runner(m: &AgentToRunner) -> &'static str {
@@ -1184,13 +1265,14 @@ mod tests {
             AgentToRunner::ToolsChanged {} => "tools_changed",
             AgentToRunner::HandsResolved { .. } => "hands_resolved",
             AgentToRunner::ApprovalChecked { .. } => "approval_checked",
+            AgentToRunner::FileUploaded { .. } => "file_uploaded",
             AgentToRunner::Ack { .. } => "ack",
             AgentToRunner::Error { .. } => "error",
         }
     }
     const AGENT_TO_RUNNER: &[&str] = &[
         "hello_ack", "segment_ack", "run_turn", "inbox", "interrupt", "cache_update", "tool_result",
-        "tools_list", "tools_changed", "hands_resolved", "approval_checked", "ack", "error",
+        "tools_list", "tools_changed", "hands_resolved", "approval_checked", "file_uploaded", "ack", "error",
     ];
 
     fn agent_event(e: &crate::model::AgentEvent) -> &'static str {

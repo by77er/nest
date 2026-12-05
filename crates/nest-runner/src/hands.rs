@@ -260,6 +260,8 @@ async fn exchange(agent: &Arc<Agent>, conn: &mut HandsConn, generation: u64, can
         };
         match next {
             Ok(Some(HandsResponse::Started { .. })) => continue,
+            // Only a `FileGet` is answered with it, and this exchange carries model tools only.
+            Ok(Some(HandsResponse::FileMeta { .. })) => continue,
             Ok(Some(HandsResponse::Result { result, .. })) => break to_mcp(result),
             Ok(Some(HandsResponse::Error { error, .. })) if !cancelled => match guest_error_next(&error) {
                 Next::RetrySame { after, .. } => return Exchange::GuestBusy(error, after),

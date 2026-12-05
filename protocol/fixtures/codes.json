@@ -21,7 +21,8 @@
     "tool_error",
     "busy",
     "at_capacity",
-    "hosts_not_ready"
+    "hosts_not_ready",
+    "too_large"
   ],
   "gateway_error_codes": [
     "unauthorized",

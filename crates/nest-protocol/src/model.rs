@@ -116,6 +116,7 @@ id_type!(CommandId, "cmd_");
 id_type!(RequestId, "req_");
 id_type!(AskId, "ask_");
 id_type!(MessageId, "msg_");
+id_type!(FileId, "fil_");
 
 /// Protocol version spoken on every control-host channel. Bumped on incompatible changes.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -170,13 +171,15 @@ pub mod error_codes {
     /// client's request guards, `injected: "*"` or `at`); the same request goes through once every such
     /// host is replaced. The message names the hosts. HTTP 409, not retryable soon.
     pub const HOSTS_NOT_READY: &str = "hosts_not_ready";
+    /// Over a size limit (a sandbox file over 25 MiB). HTTP 413.
+    pub const TOO_LARGE: &str = "too_large";
 
     /// Every code above that is sent (the legacy alias is not).
     pub const ALL: &[&str] = &[
         STALE_EPOCH, PARENT_MISMATCH, UNKNOWN_SANDBOX, UNKNOWN_AGENT, UNAUTHORIZED, FORBIDDEN,
         UNSUPPORTED_VERSION, INVALID_MESSAGE, UNKNOWN_TOOL, CAPACITY_EXHAUSTED, RATE_LIMITED, NOT_BOUND,
         SANDBOX_NOT_READY, INTERNAL, NOT_IMPLEMENTED, OUTCOME_UNKNOWN, CONFLICT, NOT_FOUND, TOOL_ERROR, BUSY,
-        AT_CAPACITY, HOSTS_NOT_READY,
+        AT_CAPACITY, HOSTS_NOT_READY, TOO_LARGE,
     ];
 
     /// `unsupported_version` under either name.

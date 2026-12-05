@@ -1,0 +1,12 @@
+{
+  "type": "file_upload",
+  "request": "req_01jbd3a7x3",
+  "call": "cal_trn01jbd2z-5",
+  "name": "chart.png",
+  "size": 1572864,
+  "media_type": "image/png",
+  "sha256": "7dccdd3bc29f50cf87f451aebaa253326ca8208a67bf4628e3b53499d05eac43",
+  "offset": 1048576,
+  "data_b64": "iVBORy10YWls",
+  "last": false
+}

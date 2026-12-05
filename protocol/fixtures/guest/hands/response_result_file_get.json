@@ -1,0 +1,18 @@
+{
+  "type": "result",
+  "call_id": "toolu_01J",
+  "result": {
+    "is_error": false,
+    "content": [
+      {
+        "type": "text",
+        "text": "Sent /home/nest/out/chart.png (48213 bytes)"
+      }
+    ],
+    "detail": {
+      "tool": "FileGet",
+      "path": "/home/nest/out/chart.png",
+      "size": 48213
+    }
+  }
+}

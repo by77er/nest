@@ -19,6 +19,7 @@ export const CommandId = prefixed("cmd_");
 export const RequestId = prefixed("req_");
 export const AskId = prefixed("ask_");
 export const MessageId = prefixed("msg_");
+export const FileId = prefixed("fil_");
 
 export const Epoch = z.number().int().nonnegative();
 export const Seq = z.number().int().nonnegative();
@@ -73,6 +74,8 @@ export const ErrorCodes = {
    * host is replaced, the same request. The message names the hosts. HTTP 409, not retryable soon.
    */
   HOSTS_NOT_READY: "hosts_not_ready",
+  /** Over a size limit (a sandbox file over 25 MiB). HTTP 413. */
+  TOO_LARGE: "too_large",
 } as const;
 /** What the control-host channels sent for `unsupported_version` before the names merged: read, never sent. */
 export const LEGACY_UNSUPPORTED_VERSION = "unsupported_protocol_version";

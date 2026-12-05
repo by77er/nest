@@ -127,6 +127,7 @@ fn ids_check_their_prefix_when_parsed() {
     rejects::<RequestId>("r_1");
     rejects::<AskId>("a_1");
     rejects::<MessageId>("m_1");
+    rejects::<FileId>("file_1");
     // Map keys go through the same check.
     assert!(serde_json::from_value::<std::collections::BTreeMap<AgentId, u32>>(json!({"x": 1})).is_err());
 }

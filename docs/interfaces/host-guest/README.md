@@ -39,7 +39,7 @@ frame := len:u32be  kind:u8  payload[len-1]        len ≤ 16 MiB (counts kind +
 kind  := 0x00 JSON (one UTF-8 JSON object)  |  0x01 DATA (opaque bytes)
 ```
 
-- **Control and hands** use JSON frames only.
+- **Control** uses JSON frames only. **Hands** does too, except the file bytes of `FileGet` (guest → host) and `FilePut` (host → guest), which travel in `DATA` frames of at most 1 MiB ([file transfer](#file-transfer)).
 - **Ingress TCP:** one JSON frame each way (request, then `accepted`/`rejected`). After `accepted`, **both directions are raw bytes** until EOF. Half-close is propagated (shutdown of write on one side → shutdown on the other). Any bytes the decoder had already buffered past the header are the start of the raw stream (`Decoder::into_remainder`).
 - **Ingress PTY** stays framed: `DATA` frames carry terminal bytes both ways, and JSON frames carry `PtyControl`.
 - **Errors:** an oversized, empty or unknown-kind frame is a protocol error. The receiver closes the connection; on control it logs and reconnects.
@@ -141,6 +141,12 @@ host → guest   HandsRequest {protocol_version, call_id, agent_id, epoch, op: {
 guest → host   [started]  then  result{call_id, result{is_error, content[], detail}}  |  error{call_id?, error, executed?, retry_after_ms?}
                v2: heartbeat{call_id} after each 10 s without another frame
 host → guest   (optional, any time)  {"type":"cancel"}   — or just close the connection
+
+file transfer (capability file_transfer; runner only, never a model tool):
+host → guest   HandsRequest{op: FileGet{file_path, max_bytes}}
+guest → host   file_meta{call_id, size, sha256, media_type?}  DATA…(size bytes)  result{detail: FileGet{path, size}}
+host → guest   HandsRequest{op: FilePut{file_path, size, sha256, no_clobber}}  DATA…(size bytes)
+guest → host   result{detail: FilePut{path, size}}
 ```
 
 - **Input format:** `op` is the **MCP tool input, verbatim**, plus `"tool": "<Name>"`. The runner never translates fields. The guest ignores fields it doesn't know; a field `hands-tools.json` lists as rejected for its tool (one that would change the call's meaning) is refused by the runner with `unsupported` before any connection (v2).
@@ -169,7 +175,7 @@ Design: [guest agent](../../sandbox/guest-agent/#admission).
 - **First frame within 5 s** of `CONNECT`, or the guest closes the connection.
 - **Frame memory:** the receiver reads a frame's length, then charges it to a budget of 1/16 of guest memory (16–64 MiB) before reading the payload. A frame that doesn't fit waits up to 2 s, then gets `error{busy, executed: false}` without a `call_id`.
 - **Caps:** once the request is read, 16 hands calls per agent and 64 in total; 256 connections on the CLI socket. Over a cap, a call waits up to 2 s (64 waiters at most), then gets `error{busy, executed: false, retry_after_ms: 1000}`.
-- **Reserved:** the control connection is separate, and `TaskStop` and `call_status` skip the caps. After its request, a hands connection accepts only `cancel` frames, so a cancel never waits for admission or memory.
+- **Reserved:** the control connection is separate, and `TaskStop` and `call_status` skip the caps. After its request, a hands connection accepts only `cancel` frames (and a `FilePut`'s `DATA` frames), so a cancel never waits for admission or memory.
 - **Heartbeats** (capability `heartbeat`): `heartbeat{call_id}` after each 10 s without another frame. With them, the runner fails a call after 30 s without a frame; with any guest, at the tool's own deadline (Bash and TaskOutput `timeout`, 120 s for the rest) plus 15 s, SPACE's stall grace ([ecw_process.rs](https://github.com/perplexityai/space/blob/main/crates/libs/data/plane/server/src/ecw_process.rs)). It closes the connection, which cancels the call, and returns `outcome_unknown`.
 
 ### Tools
@@ -259,6 +265,19 @@ Field names, defaults and limits mirror Claude Code's built-in tools ([tools ref
 - **Paging:** `head_limit` (default **250**) and `offset` apply to entries. An `offset` past the end → `No entries at this offset`.
 - **Errors:** an rg error → `is_error` with rg's diagnostic. Exit code 1 (no matches) → `No matches found` (`No files found` in `files_with_matches` mode).
 - **Bounds:** runs as the sandbox user in the agent's environment and a `calls/` cgroup; lines are cut at 2 000 columns (`--max-columns-preview`); output over 16 MiB stops the search (results marked incomplete); 120 s timeout.
+
+### File transfer
+
+> **Wire types only** (2026-12-05): no guest advertises `file_transfer` yet ([pending contract changes](../README.md#pending-contract-changes)).
+
+`FileGet` and `FilePut` move a file's bytes between the runner and the sandbox, for [sandbox files](../control-host/session/#sandbox-files). They are hands ops (`HandsOp`, tag `tool`) but **not model tools**: they're never in `HANDS_TOOLS` or `hands-tools.json`, the runner routes only those names to the guest, and it sends these ops itself, only to a guest whose `capabilities` (`HandsTarget.guest`) include **`file_transfer`**. A guest without it refuses them (`bad_request`). Fixtures: `request_FileGet.json`, `request_FilePut*.json`, `response_file_meta*.json`, `response_result_file_*.json`.
+
+- **Paths:** `file_path` is absolute or `~/`-prefixed (`~` is the sandbox user's home). Files are read and written with the sandbox user's file identity, like the file tools, but never touch the Read records (a `FilePut` doesn't count as a Read, and a `FileGet` isn't one).
+- **`DATA` frames** carry the bytes in order, each at most 1 MiB of payload (`FILE_DATA_FRAME_MAX`), totalling exactly `size`. Between `file_meta` (or a `FilePut` request) and the last `DATA` frame, the only JSON frames are the host's `cancel`, a `result` that ends the transfer early, and (v2) `heartbeat`.
+- **`FileGet {file_path, max_bytes}`:** regular files only (symlinks followed; the target must be a regular file). Over `max_bytes`, missing, or not a regular file: an `is_error` result and no `file_meta`. Otherwise `file_meta{call_id, size, sha256, media_type?}` (sha256 lowercase hex; `media_type` sniffed for png, jpeg, gif, webp and pdf, else absent), the `DATA` frames, then `result` with `detail: FileGet{path, size}` (`path` absolute). The host checks the bytes it got against `size` and `sha256` and fails the transfer on a mismatch (the file changed while it was read). A `result` before `size` bytes arrive (a read error) ends it, `is_error`.
+- **`FilePut {file_path, size, sha256, no_clobber}`:** the host sends the request, then the `DATA` frames. `no_clobber` defaults to true: an existing file is an `is_error` result. The guest creates missing parent directories (owned by the sandbox user), writes to a temporary file in the target directory, checks `size` and `sha256`, and renames it into place, so the path never holds a partial file; a mismatch is `is_error` and writes nothing. It may answer before reading all the bytes (an existing file, a parent that can't be made): the host stops sending at the first `result`. `detail: FilePut{path, size}` (`path` absolute).
+- **`detail.size`** is the bytes sent or written, 0 with `is_error`.
+- **Cancel or close** abandons the transfer; a `FilePut` cut off leaves nothing at the path.
 
 ### Path rules
 
@@ -350,6 +369,18 @@ runner (new brain for agt_a, through the gateway)   guest
   runner ─► AgentDO: the outcome, as a canonical event; the recovery context says "exited 0, output at …"
 ```
 
+**File out, then in** (`file_transfer`; the runner's frames, piped by the gateway)
+```
+runner                                                   guest
+  │ HandsRequest{FileGet{~/out/chart.png, max_bytes}} ──► │ open as the sandbox user, hash
+  │ ◄── file_meta{size: 48213, sha256, image/png}         │
+  │ ◄── DATA (≤ 1 MiB) …                                  │
+  │ ◄── result{detail: FileGet{/home/nest/out/chart.png}} │ close
+  │ HandsRequest{FilePut{~/uploads/fil_…/a.csv, size, sha256}} ──► │ mkdir -p; open a temp file
+  │ DATA (≤ 1 MiB) … ───────────────────────────────────► │ check size + sha256, rename
+  │ ◄── result{detail: FilePut{/home/nest/uploads/fil_…/a.csv, size}} │ close
+```
+
 **Background task**
 ```
 runner: Bash{run_in_background}  ──►  guest: spawn in tasks/bg_7f3a; ◄── result{task_id, output_path}
@@ -380,9 +411,10 @@ guest ─► ports{…}   (re-announced)
   - MCP cancellation, or an interrupted turn → `cancel` or close.
   - `call_id` = the MCP request ID or tool-use ID, which must be unique per agent.
   - v2: stamp the guest's version (from `resolve`); retry `executed: false` refusals; fail silent calls; look up in-flight calls with `call_status` at brain start.
+  - [File transfer](#file-transfer): send `FileGet`/`FilePut` only to a guest advertising `file_transfer`, and read and write `DATA` frames on those calls.
 - **nestd:** owns the port-1024 connection, `configure`, `resume`, `prepare_snapshot` and `thaw`. It relays `cli` requests and `ports`/`task_exited` events to the control plane. Epoch and slots come from SandboxDO.
   - v2: checks the version range, passes the guest's version and capabilities to the gateway (and, through SandboxDO, to `resolve`), sends `flush` before every commit, and drains log-site counts into its metrics.
-- **Gateway:** owns every port-1025 and port-10000 connection, one per client call or stream, and does the `Host` rewrite for previews.
+- **Gateway:** owns every port-1025 and port-10000 connection, one per client call or stream, and does the `Host` rewrite for previews. It checks only a connection's first client frame and passes later frames, `DATA` included, through unchanged ([gateway](../gateway/)).
 - **Control plane:**
   - `ports` → nestd emits a `port_opened` sandbox event for each newly listening port (closed ports aren't reported); the control plane logs it.
   - CLI `expose` maps onto `expose_port`.

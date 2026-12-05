@@ -4,7 +4,7 @@ import { z } from "zod";
 import {
   AgentEvent, AgentId, AgentRole, AgentState, AskId, CallId, CliCommand, CliResult, CommandId, CommitReason, Epoch, ErrorBody,
   EgressPolicy, ForkMode, GenerationId, GenerationKind, GenerationRecord, HostId, HostRole, InjectionSecret,
-  ManifestHash, MessageId, openEnum, RequestId, Resources, SandboxId, SandboxState, Seq, SessionId, SuspendMode,
+  FileId, ManifestHash, MessageId, openEnum, RequestId, Resources, SandboxId, SandboxState, Seq, SessionId, SuspendMode,
   TaskInfo, TimestampMs, TurnId, TurnInputKind, SandboxEvent, WorkstreamId,
 } from "./model";
 import { BindingKey, GuestInfo, HandsTarget } from "./gateway";
@@ -430,6 +430,27 @@ export type FleetToHost = z.output<typeof FleetToHost>;
 
 // --- Session channel -------------------------------------------------------------------------------
 
+/** Largest sandbox file the runner and AgentDO move (`file_upload`, `InboxMessage.files`). */
+export const MAX_FILE_BYTES = 25 * 1024 * 1024;
+/** Largest raw (decoded) `data_b64` of one `file_upload` chunk. */
+export const MAX_FILE_CHUNK_BYTES = 1024 * 1024;
+/** Most files one inbox message carries. */
+export const MAX_INBOX_FILES = 10;
+
+/** A stored sandbox file (`files/<agent>/<id>` in R2). `name` is a display name, never a sandbox path; `sha256` is lowercase hex. */
+export const FileRef = z.object({
+  id: FileId,
+  name: z.string(),
+  size: U64,
+  media_type: z.string().optional(),
+  sha256: z.string(),
+});
+export type FileRef = z.output<typeof FileRef>;
+
+/** A file delivered with an inbox message: a Worker-signed `url` (about an hour) and the sandbox `path` AgentDO chose. */
+export const FileDelivery = FileRef.extend({ url: z.string(), path: z.string() });
+export type FileDelivery = z.output<typeof FileDelivery>;
+
 export const RunnerHello = z.object({
   protocol_version: z.number().int(),
   agent: AgentId,
@@ -441,6 +462,8 @@ export const RunnerHello = z.object({
   last_seq: Seq.optional(),
   /** The runner acts on `tools_changed` (has Claude Code list again); absent from older runners, which are never sent it. */
   tools_changed: z.boolean().optional(),
+  /** The runner puts `InboxMessage.files` in the sandbox and may send `file_upload`; absent from older runners, which are sent no `files`. */
+  files: z.boolean().optional(),
 });
 
 export const ToolCall = z.object({
@@ -468,6 +491,15 @@ export const RunnerToAgentVariants = [
    */
   /** `cache_version`: the `AgentCache` whose rules held the call; AgentDO refuses a check against rules changed since. */
   z.object({ type: z.literal("approval_check"), request: RequestId, call: CallId, tool: z.string(), input: z.unknown(), cache_version: U64 }),
+  /**
+   * One chunk of a file the runner moves out of the sandbox (`publish_file`): in order from offset 0, at most
+   * `MAX_FILE_CHUNK_BYTES` decoded, each repeating the file's metadata; `last` marks the final one. Not reliable.
+   * A reconnect restarts from offset 0 with the same `call` (the dedup key). Sent only after a `hello_ack` with `files`.
+   */
+  z.object({
+    type: z.literal("file_upload"), request: RequestId, call: CallId, name: z.string(), size: U64, media_type: z.string().optional(),
+    sha256: z.string(), offset: U64, data_b64: z.string(), last: z.boolean(),
+  }),
   z.object({ type: z.literal("ack"), up_to: Seq }),
 ] as const;
 export const RunnerToAgent = z.discriminatedUnion("type", RunnerToAgentVariants);
@@ -482,6 +514,8 @@ export const InboxMessage = z.object({
   text: z.string(),
   interrupt: z.boolean().default(false),
   ts_ms: TimestampMs,
+  /** At most `MAX_INBOX_FILES`; sent only to a runner whose hello had `files` (`text` has a line for each either way). */
+  files: z.array(FileDelivery).optional(),
 });
 export type InboxMessage = z.output<typeof InboxMessage>;
 
@@ -536,6 +570,13 @@ export const ApprovalOutcome = z.discriminatedUnion("status", [
 ]);
 export type ApprovalOutcome = z.output<typeof ApprovalOutcome>;
 
+/** What a `file_upload` produced: the stored file (again, for a repeated `call`), or why not (`too_large`, `invalid_message`, `stale_epoch`). */
+export const FileUploadOutcome = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("ok"), file: FileRef }),
+  z.object({ status: z.literal("error"), error: ErrorBody }),
+]);
+export type FileUploadOutcome = z.output<typeof FileUploadOutcome>;
+
 /**
  * A `hands_resolved` carrying `outcome` and, for runners of the previous release (one release), the
  * same answer in their three-optional shape.
@@ -548,8 +589,11 @@ export function handsResolved(request: string, outcome: HandsOutcome): Extract<A
 }
 
 export const AgentToRunnerVariants = [
-  /** `rule_approvals`: this AgentDO answers `approval_check` (absent from the previous release's). */
-  z.object({ type: z.literal("hello_ack"), protocol_version: z.number().int(), durable_bytes: U64, last_seq: Seq.optional(), rule_approvals: z.boolean().optional() }),
+  /** `rule_approvals`: this AgentDO answers `approval_check`; `files`: it accepts `file_upload` (both absent from the previous release's). */
+  z.object({
+    type: z.literal("hello_ack"), protocol_version: z.number().int(), durable_bytes: U64, last_seq: Seq.optional(),
+    rule_approvals: z.boolean().optional(), files: z.boolean().optional(),
+  }),
   z.object({ type: z.literal("segment_ack"), session: SessionId, durable_bytes: U64 }),
   z.object({ type: z.literal("run_turn"), seq: Seq, turn: TurnId, input: TurnInput }),
   z.object({ type: z.literal("inbox"), seq: Seq, message: InboxMessage }),
@@ -569,6 +613,8 @@ export const AgentToRunnerVariants = [
   }),
   /** Answer to `approval_check`. */
   z.object({ type: z.literal("approval_checked"), request: RequestId, outcome: ApprovalOutcome }),
+  /** Answer to `file_upload`: after its `last` chunk, or at the first chunk refused. */
+  z.object({ type: z.literal("file_uploaded"), request: RequestId, outcome: FileUploadOutcome }),
   z.object({ type: z.literal("ack"), up_to: Seq }),
   z.object({ type: z.literal("error"), error: ErrorBody }),
 ] as const;

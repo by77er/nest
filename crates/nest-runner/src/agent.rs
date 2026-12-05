@@ -828,7 +828,7 @@ mod tests {
     }
 
     fn msg(id: &str) -> nest_protocol::control::InboxMessage {
-        nest_protocol::control::InboxMessage { id: nest_protocol::model::MessageId(id.into()), from: "user".into(), text: format!("also {id}"), interrupt: false, ts_ms: 0 }
+        nest_protocol::control::InboxMessage { id: nest_protocol::model::MessageId(id.into()), from: "user".into(), text: format!("also {id}"), interrupt: false, ts_ms: 0, files: vec![] }
     }
 
     fn cache(inbox: Vec<nest_protocol::control::InboxMessage>, version: u64) -> nest_protocol::control::AgentCache {

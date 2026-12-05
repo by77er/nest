@@ -1,0 +1,18 @@
+{
+  "type": "result",
+  "call_id": "toolu_01J",
+  "result": {
+    "is_error": true,
+    "content": [
+      {
+        "type": "text",
+        "text": "/home/nest/out/dump.tar is 104857600 bytes, over the 26214400-byte limit"
+      }
+    ],
+    "detail": {
+      "tool": "FileGet",
+      "path": "/home/nest/out/dump.tar",
+      "size": 0
+    }
+  }
+}

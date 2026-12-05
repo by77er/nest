@@ -55,6 +55,7 @@ Each is dropped once every host and runner runs the release that made it optiona
 - **Platform tools:** the catalog becomes the grant-filtered one in [agents/tools/](../agents/tools/), plus each `mcp` or `api` capability's tools (`<capability>_<tool>`, `<capability>_request`). `ToolDef` drops `roles` and `requires_approval`; sinks and `when_tainted` come from grants. Capability definitions are control-plane data, not contract.
 - **`EgressPolicy` layers** are `base`, `sandbox` and `grant` (today `base`, `workstream`, `sandbox`).
 - **IDs:** `tpl_` (template).
+- **Sandbox files** (2026-12-05; wire types and fixtures landed, behaviour not built): the guest's `FileGet`/`FilePut` behind capability `file_transfer` ([host-guest](host-guest/#file-transfer)); the session channel's `hello.files` and `hello_ack.files` flags, `file_upload`/`file_uploaded` and `InboxMessage.files` ([session](control-host/session/#sandbox-files)). Once built, the three flags are capabilities kept until every guest, runner and AgentDO in reach of a rollback sends them.
 - **Guest CLI:** `nest hold`.
 - **Metrics:** hosts send a `metrics` frame on the fleet channel every 60 s ([metrics](../control-plane/metrics/)).
 - **Session channel:** one stream per file of the session directory, keyed by relative path; `segment_ack` follows the SQLite commit.

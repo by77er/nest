@@ -1,0 +1,18 @@
+{
+  "type": "result",
+  "call_id": "toolu_01K",
+  "result": {
+    "is_error": false,
+    "content": [
+      {
+        "type": "text",
+        "text": "Wrote /home/nest/uploads/fil_01jbd2k9m4/scores.csv (17 bytes)"
+      }
+    ],
+    "detail": {
+      "tool": "FilePut",
+      "path": "/home/nest/uploads/fil_01jbd2k9m4/scores.csv",
+      "size": 17
+    }
+  }
+}
