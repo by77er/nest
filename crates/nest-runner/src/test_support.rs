@@ -162,10 +162,10 @@ async fn serve(mut s: tokio::net::UnixStream, log: Arc<Mutex<GuestLog>>) {
                 (l.files.get(&g.file_path).cloned(), corrupt)
             };
             let Some(data) = data else {
-                return reply_file(&mut s, call_id, true, &format!("{}: no such file", g.file_path), HandsDetail::FileGet { path: g.file_path.clone(), size: 0 }).await;
+                return reply_file(&mut s, call_id, true, &format!("File does not exist: {}", g.file_path), HandsDetail::FileGet { path: g.file_path.clone(), size: 0 }).await;
             };
             if data.len() as u64 > g.max_bytes {
-                let text = format!("{} is {} bytes, over the {}-byte limit", g.file_path, data.len(), g.max_bytes);
+                let text = format!("{} is {} bytes, over the limit of {} bytes.", g.file_path, data.len(), g.max_bytes);
                 return reply_file(&mut s, call_id, true, &text, HandsDetail::FileGet { path: g.file_path.clone(), size: 0 }).await;
             }
             let sha256 = if corrupt { "0".repeat(64) } else { nest_hands_client::sha256_hex(&data) };
@@ -186,7 +186,7 @@ async fn serve(mut s: tokio::net::UnixStream, log: Arc<Mutex<GuestLog>>) {
             let exists = log.lock().await.files.contains_key(&p.file_path);
             if exists && p.no_clobber {
                 // Answered before the bytes, as the guest may.
-                let text = format!("{} already exists", p.file_path);
+                let text = format!("{} already exists (no_clobber).", p.file_path);
                 return reply_file(&mut s, call_id, true, &text, HandsDetail::FilePut { path: p.file_path.clone(), size: 0 }).await;
             }
             let mut data = Vec::new();
@@ -198,10 +198,11 @@ async fn serve(mut s: tokio::net::UnixStream, log: Arc<Mutex<GuestLog>>) {
                 data.extend_from_slice(&f.payload);
             }
             if nest_hands_client::sha256_hex(&data) != p.sha256 || data.len() as u64 != p.size {
-                return reply_file(&mut s, call_id, true, "sha256 mismatch", HandsDetail::FilePut { path: p.file_path.clone(), size: 0 }).await;
+                return reply_file(&mut s, call_id, true, "sha256 mismatch; nothing was written.", HandsDetail::FilePut { path: p.file_path.clone(), size: 0 }).await;
             }
             log.lock().await.files.insert(p.file_path.clone(), data);
-            return reply_file(&mut s, call_id, false, "written", HandsDetail::FilePut { path: p.file_path.clone(), size: p.size }).await;
+            let text = format!("Wrote {} bytes to {}.", p.size, p.file_path);
+            return reply_file(&mut s, call_id, false, &text, HandsDetail::FilePut { path: p.file_path.clone(), size: p.size }).await;
         }
         HandsOp::Bash(b) if b.command.starts_with("hangup") => return,
         HandsOp::Bash(b) if b.command.starts_with("sleep") => {

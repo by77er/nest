@@ -26,6 +26,10 @@ use crate::runtime::{Agent, Upload};
 /// The tool's name (the model sees `mcp__nest__publish_file`).
 pub const PUBLISH_FILE: &str = "publish_file";
 
+/// How many times `publish_file` sends a file AgentDO refused as retryable, and the pause between.
+const UPLOAD_ATTEMPTS: u32 = 3;
+const UPLOAD_RETRY_PAUSE: Duration = Duration::from_secs(1);
+
 /// `<why>` for every file of an agent with no sandbox.
 pub const NO_SANDBOX: &str = "this agent has no sandbox";
 
@@ -126,7 +130,7 @@ pub async fn publish_with(cfg: &Config, agent: &Arc<Agent>, arguments: Value, ca
         _ => path.to_string(),
     };
     let name = display_name(args.name.as_deref(), &read_path);
-    let upload = Upload {
+    let upload = Arc::new(Upload {
         request: RequestId(format!("req_{}", uuid::Uuid::new_v4().simple())),
         // One per publish, the same across a restarted upload: AgentDO's dedup key.
         call: CallId(format!("cal_pub{}", uuid::Uuid::new_v4().simple())),
@@ -134,10 +138,25 @@ pub async fn publish_with(cfg: &Config, agent: &Arc<Agent>, arguments: Value, ca
         media_type: got.meta.media_type.clone(),
         sha256: got.meta.sha256.clone(),
         data: got.data,
-    };
-    let outcome = tokio::select! {
-        r = agent.upload_file(upload, cfg.file_upload_timeout) => r,
-        _ = cancel.cancelled() => return ToolCallResult::error("interrupted; the file may or may not have been published"),
+    });
+    // A refusal AgentDO marks retryable (a transient `internal`) is tried again, from offset 0
+    // with the same call, within the same time.
+    let deadline = tokio::time::Instant::now() + cfg.file_upload_timeout;
+    let mut attempts = 0;
+    let outcome = loop {
+        attempts += 1;
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let outcome = tokio::select! {
+            r = agent.upload_file(upload.clone(), left) => r,
+            _ = cancel.cancelled() => return ToolCallResult::error("interrupted; the file may or may not have been published"),
+        };
+        match &outcome {
+            Ok(FileUploadOutcome::Error { error }) if error.retryable && attempts < UPLOAD_ATTEMPTS && !left.is_zero() => {
+                tracing::info!(agent = %agent.id, call = %upload.call.0, "file_upload refused ({}), trying again", error.code);
+                tokio::time::sleep(UPLOAD_RETRY_PAUSE.min(left)).await;
+            }
+            _ => break outcome,
+        }
     };
     match outcome {
         Ok(FileUploadOutcome::Ok { file }) => ToolCallResult::text(format!(
@@ -189,23 +208,28 @@ pub fn no_sandbox_lines(files: &[FileDelivery]) -> Vec<String> {
     files.iter().map(|f| failure_line(&f.file.name, NO_SANDBOX)).collect()
 }
 
-/// What is at the path first: the same file there already (a message handed over again) is done,
-/// with no download (its URL may have expired); a different one is a failure; nothing, the
-/// download and the put.
+/// The guest's text for a `FilePut` refused because the path exists (`no_clobber`).
+const EXISTS: &str = "already exists (no_clobber)";
+
+/// A file already at its path is done: AgentDO's path (`~/uploads/<fil>/<name>`) is the file's
+/// own, so it is this file, put by an earlier delivery of the same message (a resend, a requeued
+/// or recovery turn), perhaps changed by the agent since; it is never overwritten. So: look first
+/// (no download, whose URL may have expired); if nothing is there, download and put; a put that
+/// finds the path taken meanwhile (two deliveries at once) is done too.
 async fn deliver_one(cfg: &Config, agent: &Arc<Agent>, f: &FileDelivery, cancel: &CancellationToken, budgets: &Budgets) -> Result<(), String> {
     if f.file.size > MAX_FILE_BYTES {
         return Err(format!("it is over {}", format_size(MAX_FILE_BYTES)));
     }
     match hands::file_call(agent, FileCall::Stat { path: &f.path, max_bytes: MAX_FILE_BYTES }, cancel, budgets, cfg.file_timeout).await {
-        Ok(FileDone::Meta(m)) if m.size == f.file.size && m.sha256 == f.file.sha256 => return Ok(()),
-        Ok(_) => return Err(format!("a different file is already at {}", f.path)),
-        // Nothing there (or nothing readable): put it.
+        Ok(_) => return Ok(()),
+        // Nothing readable there (missing, or the put will say what is in the way).
         Err(FileFailure::Refused(_)) => {}
         Err(FileFailure::Unavailable(why)) => return Err(why),
     }
     let data = download(&f.url, f.file.size, &f.file.sha256).await?;
     match hands::file_call(agent, FileCall::Put { path: &f.path, data: &data, sha256: &f.file.sha256 }, cancel, budgets, cfg.file_timeout).await {
         Ok(_) => Ok(()),
+        Err(FileFailure::Refused(why)) if why.contains(EXISTS) => Ok(()),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -298,7 +322,7 @@ mod tests {
 
     /// An agent with hands in a sandbox whose guest advertises `caps`, its target cached (no
     /// `hands_resolve`), its AgentDO taking files and answering each upload with `answer`.
-    async fn setup(caps: &[&str], answer: fn(&Upload) -> FileUploadOutcome) -> Setup {
+    async fn setup(caps: &[&str], answer: impl Fn(&Upload) -> FileUploadOutcome + Send + 'static) -> Setup {
         let gw = TestGateway::start().await;
         let guest = FakeGuest::start().await;
         gw.add_sandbox_with(SBX, 4, &guest.path, &[AGENT], caps);
@@ -369,11 +393,12 @@ mod tests {
     async fn publish_failures_say_why() {
         let s = setup(&[CAP_FILE_TRANSFER], stored).await;
         let r = publish_now(&s, serde_json::json!({"path": "/nope"})).await;
-        assert!(r.is_error && text(&r).contains("couldn't read /nope") && text(&r).contains("no such file"), "{r:?}");
+        assert_eq!(text(&r), "couldn't read /nope: File does not exist: /nope", "{r:?}");
+        assert!(r.is_error);
         // Over 25 MiB: refused by the guest against the request's max_bytes.
         s.guest.put_file("/big", vec![0; MAX_FILE_BYTES as usize + 1]).await;
         let r = publish_now(&s, serde_json::json!({"path": "/big"})).await;
-        assert!(r.is_error && text(&r).contains("over the 26214400-byte limit"), "{r:?}");
+        assert!(r.is_error && text(&r).contains("over the limit of 26214400 bytes."), "{r:?}");
         // The bytes don't match the digest the guest announced (the file changed while read).
         s.guest.put_file("/small", bytes(10)).await;
         s.guest.corrupt_gets(1).await;
@@ -388,6 +413,36 @@ mod tests {
         s.guest.put_file("/small", bytes(10)).await;
         let r = publish_now(&s, serde_json::json!({"path": "/small"})).await;
         assert!(r.is_error && text(&r).contains("couldn't publish small (10 B): over 25 MiB (too_large)"), "{r:?}");
+        assert_eq!(s.uploads.lock().unwrap().len(), 1, "a refusal that isn't retryable is final");
+    }
+
+    /// A transient refusal (`internal`, retryable) is sent again with the same call, and the
+    /// publish succeeds; one that persists ends as an error after a few tries.
+    #[tokio::test]
+    async fn a_retryable_refusal_is_sent_again_with_the_same_call() {
+        let transient = |fail: usize| {
+            let n = std::sync::atomic::AtomicUsize::new(0);
+            move |u: &Upload| {
+                if n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < fail {
+                    FileUploadOutcome::Error { error: ErrorBody { code: error_codes::INTERNAL.into(), message: "R2 hiccup".into(), retryable: true } }
+                } else {
+                    stored(u)
+                }
+            }
+        };
+        let s = setup(&[CAP_FILE_TRANSFER], transient(1)).await;
+        s.guest.put_file("/small", bytes(10)).await;
+        let r = publish_now(&s, serde_json::json!({"path": "/small"})).await;
+        assert!(!r.is_error, "{r:?}");
+        let seen = s.uploads.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].call, seen[1].call, "the same call: AgentDO's dedup key");
+
+        let s = setup(&[CAP_FILE_TRANSFER], transient(usize::MAX)).await;
+        s.guest.put_file("/small", bytes(10)).await;
+        let r = publish_now(&s, serde_json::json!({"path": "/small"})).await;
+        assert!(r.is_error && text(&r).contains("R2 hiccup (internal)"), "{r:?}");
+        assert_eq!(s.uploads.lock().unwrap().len(), UPLOAD_ATTEMPTS as usize);
     }
 
     /// A guest that doesn't advertise `file_transfer` is never sent a file op.
@@ -452,7 +507,7 @@ mod tests {
         let (base, hits) = http_server(HashMap::from([
             ("/a", (200, a.clone())),
             ("/b", (200, b.clone())),
-            ("/tampered", (200, bytes(17))),
+            ("/tampered", (200, vec![0; 17])),
         ]))
         .await;
         let cfg = Config::default();
@@ -468,7 +523,8 @@ mod tests {
         assert_eq!((seen["/a"], seen["/b"]), (1, 1), "re-delivery downloaded again");
 
         // A missing blob, bytes that don't match the digest, an unreachable URL (whose signature
-        // never reaches the text), and a different file already at the path.
+        // never reaches the text); and a file already at the path (changed by the agent since),
+        // which is done and never clobbered.
         let mut wrong = delivery("fil_c", "c.csv", &b, &format!("{base}/tampered"));
         wrong.file.sha256 = sha256_hex(&b);
         let mut taken = delivery("fil_a", "a.bin", &bytes(3), &format!("{base}/a"));
@@ -480,14 +536,23 @@ mod tests {
             taken,
         ];
         let lines = deliver(&cfg, &s.agent, &files, &CancellationToken::new()).await;
-        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines.len(), 3, "{lines:?}");
         assert_eq!(lines[0], failure_line("d.txt", "downloading it failed: HTTP 404"));
         assert_eq!(lines[1], failure_line("c.csv", "the download doesn't match its sha256"));
         assert!(lines[2].starts_with("[file] e.txt: couldn't be put in your sandbox (downloading it failed"), "{}", lines[2]);
         assert!(!lines[2].contains("s3cret"), "the signed URL leaked: {}", lines[2]);
-        assert_eq!(lines[3], failure_line("a.bin", "a different file is already at ~/uploads/fil_a/a.bin"));
         assert_eq!(s.guest.file("~/uploads/fil_a/a.bin").await, Some(a), "never clobbered");
         assert_eq!(s.guest.file("~/uploads/fil_c/c.csv").await, None);
+
+        // A file the guest won't read whole is still a file at the path: the put that finds it
+        // taken counts as done, and nothing is overwritten.
+        let big = vec![7; MAX_FILE_BYTES as usize + 1];
+        s.guest.put_file("~/uploads/fil_g/g.bin", big.clone()).await;
+        let mut g = delivery("fil_g", "g.bin", &b, &format!("{base}/b"));
+        g.path = "~/uploads/fil_g/g.bin".into();
+        let lines = deliver(&cfg, &s.agent, &[g], &CancellationToken::new()).await;
+        assert!(lines.is_empty(), "{lines:?}");
+        assert!(s.guest.file("~/uploads/fil_g/g.bin").await == Some(big));
     }
 
     /// An agent with no sandbox gets a line per file, and nothing is fetched.

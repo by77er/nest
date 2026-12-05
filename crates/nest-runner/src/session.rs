@@ -935,11 +935,13 @@ mod resolve_tests {
         tokio::time::timeout(Duration::from_secs(5), watch.changed()).await.expect("tools_changed reached the watcher").unwrap();
         assert!(server.await.unwrap(), "the hello advertised tools_changed");
     }
+    /// A `file_upload` chunk as the fake AgentDO saw it: (request, call, offset, decoded length, last).
+    type Chunk = (String, String, u64, usize, bool);
+
     /// One `hello_ack` per connection, in order (`files` each), and what the fake AgentDO saw.
     struct UploadAgentDo {
-        /// Per connection: the hello's `files`, and each `file_upload` chunk's (request, call,
-        /// offset, decoded length, last).
-        conns: Vec<(bool, Vec<(String, String, u64, usize, bool)>)>,
+        /// Per connection: the hello's `files`, and each `file_upload` chunk.
+        conns: Vec<(bool, Vec<Chunk>)>,
         bytes: Vec<u8>,
     }
 
@@ -1030,7 +1032,7 @@ mod resolve_tests {
             assert!(agent.accepts_files());
             let u = upload(data.clone());
             let request = u.request.0.clone();
-            let got = agent.upload_file(u, Duration::from_secs(20)).await;
+            let got = agent.upload_file(Arc::new(u), Duration::from_secs(20)).await;
             assert!(matches!(&got, Ok(FileUploadOutcome::Ok { file }) if file.id.0 == "fil_up"), "{got:?}");
             let seen = server.await.unwrap();
             assert!(seen.conns.iter().all(|(files, _)| *files), "every hello says files");
@@ -1057,7 +1059,7 @@ mod resolve_tests {
         agent.set_files_accepted(true); // what an earlier connection said
         let waiter = {
             let a = agent.clone();
-            tokio::spawn(async move { a.upload_file(upload(vec![1, 2, 3]), Duration::from_secs(20)).await })
+            tokio::spawn(async move { a.upload_file(Arc::new(upload(vec![1, 2, 3])), Duration::from_secs(20)).await })
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
         rt.host_token.send_replace(Some(Secret("tok".into())));

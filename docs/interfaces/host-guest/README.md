@@ -268,7 +268,7 @@ Field names, defaults and limits mirror Claude Code's built-in tools ([tools ref
 
 ### File transfer
 
-> **Guest built** (2026-12-05): the guest serves these ops and advertises `file_transfer`; no runner sends them yet ([pending contract changes](../README.md#pending-contract-changes)). A guest image built before it refuses them (`bad_request`).
+> **Guest built** (2026-12-05): the guest serves these ops and advertises `file_transfer`; the runner sends them ([runner](../../agents/runner/#sandbox-files)) ([pending contract changes](../README.md#pending-contract-changes)). A guest image built before it refuses them (`bad_request`).
 
 `FileGet` and `FilePut` move a file's bytes between the runner and the sandbox, for [sandbox files](../control-host/session/#sandbox-files). They are hands ops (`HandsOp`, tag `tool`) but **not model tools**: they're never in `HANDS_TOOLS` or `hands-tools.json`, the runner routes only those names to the guest, and it sends these ops itself, only to a guest whose `capabilities` (`HandsTarget.guest`) include **`file_transfer`**. A guest without it refuses them (`bad_request`). Fixtures: `request_FileGet.json`, `request_FilePut*.json`, `response_file_meta*.json`, `response_result_file_*.json`.
 

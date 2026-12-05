@@ -631,12 +631,12 @@ impl Agent {
 
     /// Send a file to AgentDO and wait for its `file_uploaded`. Dropping the future (a cancelled
     /// call) stops the upload, and a late answer is ignored.
-    pub async fn upload_file(&self, upload: Upload, timeout: Duration) -> Result<FileUploadOutcome, UploadTimeout> {
+    pub async fn upload_file(&self, upload: Arc<Upload>, timeout: Duration) -> Result<FileUploadOutcome, UploadTimeout> {
         let req = upload.request.clone();
         let (tx, rx) = oneshot::channel();
         self.pending_uploads.lock().unwrap().insert(req.clone(), tx);
         let _guard = PendingUpload { agent: self, req };
-        self.send_out(Outbound::FileUpload(Arc::new(upload)));
+        self.send_out(Outbound::FileUpload(upload));
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(outcome)) => Ok(outcome),
             _ => Err(UploadTimeout),
