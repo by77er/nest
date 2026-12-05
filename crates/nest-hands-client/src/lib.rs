@@ -19,7 +19,9 @@ use nest_protocol::gateway::{
     error_code, parse_binding,
 };
 use nest_protocol::guest::frame::{self, Kind};
+use nest_protocol::guest::{CAP_FILE_TRANSFER, FILE_DATA_FRAME_MAX, HandsOp, HandsRequest, HandsResponse, HandsResult};
 use nest_protocol::model::{Epoch, ErrorBody};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
@@ -374,8 +376,8 @@ impl std::error::Error for Closed {}
 pub enum RecvError {
     /// A close frame with a non-normal code (see [`Closed`]).
     Closed(Closed),
-    /// Not the contract: a text message after `bound`, a `DATA` frame, a message that is not
-    /// exactly one frame, or a frame whose JSON does not parse as `T`.
+    /// Not the contract: a text message after `bound`, a `DATA` frame outside a file transfer, a
+    /// message that is not exactly one frame, or a frame whose JSON does not parse as `T`.
     Protocol(String),
     /// The socket failed, including a reset without a close handshake (`ConnectionReset`).
     Io(io::Error),
@@ -392,6 +394,124 @@ impl std::fmt::Display for RecvError {
 }
 
 impl std::error::Error for RecvError {}
+
+/// A frame from the guest: JSON, or a `DATA` frame's bytes (only a file transfer carries those).
+#[derive(Debug)]
+pub enum Incoming<T> {
+    Json(T),
+    Data(Vec<u8>),
+}
+
+/// What the guest said of a file before its bytes (`file_meta`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileMeta {
+    pub size: u64,
+    /// Lowercase hex SHA-256.
+    pub sha256: String,
+    pub media_type: Option<String>,
+}
+
+/// A whole file read with [`HandsConn::file_get`], checked against its meta.
+#[derive(Debug)]
+pub struct FileGot {
+    pub meta: FileMeta,
+    pub data: Vec<u8>,
+    pub result: HandsResult,
+}
+
+/// What [`FileError::Unsupported`] says, for the caller to show.
+pub const GUEST_TOO_OLD: &str = "this sandbox's guest is too old to transfer files";
+
+/// Why a file transfer failed.
+#[derive(Debug)]
+pub enum FileError {
+    /// The guest doesn't advertise [`CAP_FILE_TRANSFER`]: nothing was sent.
+    Unsupported,
+    /// The guest's `is_error` result (missing, too big, not a regular file, a read error).
+    Failed(HandsResult),
+    /// The guest's `error` frame (e.g. `busy` before anything ran: [`guest_error_next`]).
+    Guest(ErrorBody),
+    /// The bytes don't match what the guest announced.
+    Integrity(String),
+    /// Frames out of the contract's order.
+    Protocol(String),
+    Recv(RecvError),
+    Send(io::Error),
+    /// The gateway closed normally before the guest's answer.
+    Closed,
+}
+
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FileError::Unsupported => f.write_str(GUEST_TOO_OLD),
+            FileError::Failed(r) => f.write_str(&result_text(r)),
+            FileError::Guest(e) => write!(f, "{}: {}", e.code, e.message),
+            FileError::Integrity(m) | FileError::Protocol(m) => f.write_str(m),
+            FileError::Recv(e) => write!(f, "{e}"),
+            FileError::Send(e) => write!(f, "sending failed: {e}"),
+            FileError::Closed => f.write_str("the connection closed before the guest answered"),
+        }
+    }
+}
+
+impl std::error::Error for FileError {}
+
+/// A result's text content, joined (what the model would read).
+pub fn result_text(r: &HandsResult) -> String {
+    let parts: Vec<&str> = r
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            nest_protocol::guest::ToolContent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() { "the guest refused it".into() } else { parts.join(" ") }
+}
+
+/// Lowercase hex SHA-256, as the guest and AgentDO write it.
+pub fn sha256_hex(data: &[u8]) -> String {
+    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn ws_io(e: WsError) -> io::Error {
+    match e {
+        WsError::Io(io) => io,
+        other => io::Error::other(other.to_string()),
+    }
+}
+
+fn data_message(bytes: &[u8]) -> io::Result<Message> {
+    let frame = frame::encode(Kind::Data, bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    Ok(Message::Binary(frame.into()))
+}
+
+/// One WebSocket read after `bound`: `None` to read again (a ping, a pong), else the answer.
+fn decode<T: serde::de::DeserializeOwned>(next: Option<Result<Message, WsError>>) -> Option<Result<Option<Incoming<T>>, RecvError>> {
+    Some(match next {
+        None => Ok(None),
+        Some(Ok(Message::Binary(b))) => match frame::one_frame(&b) {
+            Err(e) => Err(RecvError::Protocol(e.to_string())),
+            Ok((Kind::Data, payload)) => Ok(Some(Incoming::Data(payload.to_vec()))),
+            Ok((Kind::Json, payload)) => serde_json::from_slice(payload)
+                .map(|v| Some(Incoming::Json(v)))
+                .map_err(|e| RecvError::Protocol(format!("guest frame: {e}"))),
+        },
+        Some(Ok(Message::Close(cf))) => match cf {
+            Some(cf) if cf.code != CloseCode::Normal => Err(RecvError::Closed(Closed { code: u16::from(cf.code), reason: cf.reason.to_string() })),
+            _ => Ok(None),
+        },
+        Some(Ok(Message::Text(_))) => Err(RecvError::Protocol("text message after bound".into())),
+        Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => return None,
+        Some(Err(WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => Err(RecvError::Io(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "gateway reset the connection without a close handshake",
+        ))),
+        Some(Err(WsError::Io(e))) => Err(RecvError::Io(e)),
+        Some(Err(e)) => Err(RecvError::Protocol(e.to_string())),
+    })
+}
 
 fn transport(e: WsError) -> OpenError {
     OpenError::Transport(match e {
@@ -628,13 +748,7 @@ impl HandsConn {
     pub async fn send_json<T: serde::Serialize>(&mut self, v: &T) -> io::Result<()> {
         let bytes = frame::encode_json(v)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        self.ws
-            .send(Message::Binary(bytes.into()))
-            .await
-            .map_err(|e| match e {
-                WsError::Io(io) => io,
-                other => io::Error::other(other.to_string()),
-            })
+        self.ws.send(Message::Binary(bytes.into())).await.map_err(ws_io)
     }
 
     /// The next JSON frame from the guest. `Ok(None)` only when the gateway closed normally (a
@@ -648,6 +762,17 @@ impl HandsConn {
     pub async fn recv_json<T: serde::de::DeserializeOwned>(
         &mut self,
     ) -> Result<Option<T>, RecvError> {
+        match self.recv_frame().await? {
+            None => Ok(None),
+            Some(Incoming::Json(v)) => Ok(Some(v)),
+            Some(Incoming::Data(_)) => Err(RecvError::Protocol("data frame on the hands channel".into())),
+        }
+    }
+
+    /// [`HandsConn::recv_json`], also taking `DATA` frames (a file transfer's bytes).
+    pub async fn recv_frame<T: serde::de::DeserializeOwned>(
+        &mut self,
+    ) -> Result<Option<Incoming<T>>, RecvError> {
         loop {
             let next = match tokio::time::timeout(self.keepalive, self.ws.next()).await {
                 Ok(next) => next,
@@ -658,45 +783,169 @@ impl HandsConn {
                     continue;
                 }
             };
-            match next {
-                None => return Ok(None),
-                Some(Ok(Message::Binary(b))) => {
-                    let (kind, payload) =
-                        frame::one_frame(&b).map_err(|e| RecvError::Protocol(e.to_string()))?;
-                    if kind != Kind::Json {
-                        return Err(RecvError::Protocol(
-                            "data frame on the hands channel".into(),
-                        ));
-                    }
-                    return serde_json::from_slice(payload)
-                        .map(Some)
-                        .map_err(|e| RecvError::Protocol(format!("guest frame: {e}")));
-                }
-                Some(Ok(Message::Close(cf))) => {
-                    return match cf {
-                        Some(cf) if cf.code != CloseCode::Normal => {
-                            Err(RecvError::Closed(Closed {
-                                code: u16::from(cf.code),
-                                reason: cf.reason.to_string(),
-                            }))
-                        }
-                        _ => Ok(None),
-                    };
-                }
-                Some(Ok(Message::Text(_))) => {
-                    return Err(RecvError::Protocol("text message after bound".into()));
-                }
-                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
-                Some(Err(WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => {
-                    return Err(RecvError::Io(io::Error::new(
-                        io::ErrorKind::ConnectionReset,
-                        "gateway reset the connection without a close handshake",
-                    )));
-                }
-                Some(Err(WsError::Io(e))) => return Err(RecvError::Io(e)),
-                Some(Err(e)) => return Err(RecvError::Protocol(e.to_string())),
+            if let Some(r) = decode(next) {
+                return r;
             }
         }
+    }
+
+    /// Send one `DATA` frame (a `FilePut`'s bytes) as one binary message.
+    pub async fn send_data(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let message = data_message(bytes)?;
+        self.ws.send(message).await.map_err(ws_io)
+    }
+
+    /// Whether the guest serves `FileGet` and `FilePut` ([`CAP_FILE_TRANSFER`] in what the gateway
+    /// reported in `bound`).
+    pub fn supports_file_transfer(&self) -> bool {
+        self.guest.capabilities.iter().any(|c| c == CAP_FILE_TRANSFER)
+    }
+
+    /// Run a `FileGet` request and read the whole file: `file_meta`, the `DATA` frames, then the
+    /// `result`. The bytes are checked against the meta's `size` and `sha256`, and never exceed
+    /// the request's `max_bytes`. Refused with [`FileError::Unsupported`], before anything is
+    /// sent, when the guest doesn't advertise [`CAP_FILE_TRANSFER`].
+    pub async fn file_get(&mut self, req: &HandsRequest) -> Result<FileGot, FileError> {
+        let max = match &req.op {
+            HandsOp::FileGet(g) => g.max_bytes,
+            other => return Err(FileError::Protocol(format!("file_get with a {} request", other.tool_name()))),
+        };
+        self.start_file_op(req).await?;
+        let mut meta: Option<FileMeta> = None;
+        let mut data: Vec<u8> = Vec::new();
+        loop {
+            match self.recv_frame::<HandsResponse>().await.map_err(FileError::Recv)? {
+                None => return Err(FileError::Closed),
+                Some(Incoming::Json(HandsResponse::Started { .. })) => {}
+                Some(Incoming::Json(HandsResponse::FileMeta { size, sha256, media_type, .. })) => {
+                    if meta.is_some() {
+                        return Err(FileError::Protocol("a second file_meta".into()));
+                    }
+                    if size > max {
+                        return Err(FileError::Integrity(format!("the guest announced {size} bytes, over the {max} asked for")));
+                    }
+                    data.reserve_exact(size as usize);
+                    meta = Some(FileMeta { size, sha256, media_type });
+                }
+                Some(Incoming::Data(bytes)) => {
+                    let Some(m) = &meta else { return Err(FileError::Protocol("a DATA frame before file_meta".into())) };
+                    if (data.len() + bytes.len()) as u64 > m.size {
+                        return Err(FileError::Integrity(format!("the guest sent more than the {} bytes it announced", m.size)));
+                    }
+                    data.extend_from_slice(&bytes);
+                }
+                Some(Incoming::Json(HandsResponse::Result { result, .. })) => {
+                    if result.is_error {
+                        return Err(FileError::Failed(result));
+                    }
+                    let Some(meta) = meta else { return Err(FileError::Protocol("a FileGet result without file_meta".into())) };
+                    if data.len() as u64 != meta.size {
+                        return Err(FileError::Integrity(format!("got {} of the {} bytes announced", data.len(), meta.size)));
+                    }
+                    if sha256_hex(&data) != meta.sha256 {
+                        return Err(FileError::Integrity("the bytes don't match the announced sha256 (the file changed while it was read)".into()));
+                    }
+                    return Ok(FileGot { meta, data, result });
+                }
+                Some(Incoming::Json(HandsResponse::Error { error, .. })) => return Err(FileError::Guest(error)),
+            }
+        }
+    }
+
+    /// Run a `FileGet` request only up to its `file_meta` (size and digest of the file there), then
+    /// stop reading: the caller hangs up, which abandons the transfer. A missing file, or one over
+    /// `max_bytes`, is the guest's `is_error` result ([`FileError::Failed`]).
+    pub async fn file_stat(&mut self, req: &HandsRequest) -> Result<FileMeta, FileError> {
+        if !matches!(req.op, HandsOp::FileGet(_)) {
+            return Err(FileError::Protocol(format!("file_stat with a {} request", req.op.tool_name())));
+        }
+        self.start_file_op(req).await?;
+        loop {
+            match self.recv_frame::<HandsResponse>().await.map_err(FileError::Recv)? {
+                None => return Err(FileError::Closed),
+                Some(Incoming::Json(HandsResponse::Started { .. })) => {}
+                Some(Incoming::Json(HandsResponse::FileMeta { size, sha256, media_type, .. })) => {
+                    return Ok(FileMeta { size, sha256, media_type });
+                }
+                Some(Incoming::Data(_)) => return Err(FileError::Protocol("a DATA frame before file_meta".into())),
+                Some(Incoming::Json(HandsResponse::Result { result, .. })) if result.is_error => return Err(FileError::Failed(result)),
+                Some(Incoming::Json(HandsResponse::Result { .. })) => {
+                    return Err(FileError::Protocol("a FileGet result without file_meta".into()));
+                }
+                Some(Incoming::Json(HandsResponse::Error { error, .. })) => return Err(FileError::Guest(error)),
+            }
+        }
+    }
+
+    /// Run a `FilePut` request: the request, then `data` as `DATA` frames of at most
+    /// [`FILE_DATA_FRAME_MAX`], then the guest's `result` (`Ok` even when it is `is_error`: an
+    /// existing file under `no_clobber`, a digest mismatch). The guest may answer before it has
+    /// read every byte; sending stops at its first answer. `data` must be the request's `size`
+    /// bytes. Refused with [`FileError::Unsupported`], before anything is sent, when the guest
+    /// doesn't advertise [`CAP_FILE_TRANSFER`].
+    pub async fn file_put(&mut self, req: &HandsRequest, data: &[u8]) -> Result<HandsResult, FileError> {
+        match &req.op {
+            HandsOp::FilePut(p) if p.size == data.len() as u64 => {}
+            HandsOp::FilePut(p) => {
+                return Err(FileError::Protocol(format!("file_put of {} bytes for a request of {}", data.len(), p.size)));
+            }
+            other => return Err(FileError::Protocol(format!("file_put with a {} request", other.tool_name()))),
+        }
+        self.start_file_op(req).await?;
+        // Send and read at once, so an early answer (and a guest that stopped reading) ends the
+        // upload instead of blocking it on a full socket.
+        let early = {
+            let (mut sink, mut stream) = (&mut self.ws).split();
+            let sending = async {
+                for chunk in data.chunks(FILE_DATA_FRAME_MAX) {
+                    sink.send(data_message(chunk)?).await.map_err(ws_io)?;
+                }
+                Ok::<(), io::Error>(())
+            };
+            let answer = async {
+                loop {
+                    if let Some(r) = decode::<HandsResponse>(stream.next().await) {
+                        break r;
+                    }
+                }
+            };
+            tokio::pin!(sending, answer);
+            tokio::select! {
+                sent = &mut sending => match sent {
+                    Ok(()) => None,
+                    // The guest may have answered and closed: what it said is still readable.
+                    Err(e) => match tokio::time::timeout(CLOSE_TIMEOUT, &mut answer).await {
+                        Ok(r) => Some(r),
+                        Err(_) => return Err(FileError::Send(e)),
+                    },
+                },
+                r = &mut answer => Some(r),
+            }
+        };
+        let mut next = early;
+        loop {
+            let frame = match next.take() {
+                Some(r) => r,
+                None => self.recv_frame::<HandsResponse>().await,
+            };
+            match frame.map_err(FileError::Recv)? {
+                None => return Err(FileError::Closed),
+                Some(Incoming::Json(HandsResponse::Result { result, .. })) => return Ok(result),
+                Some(Incoming::Json(HandsResponse::Error { error, .. })) => return Err(FileError::Guest(error)),
+                Some(Incoming::Json(HandsResponse::Started { .. })) => {}
+                Some(Incoming::Json(HandsResponse::FileMeta { .. })) | Some(Incoming::Data(_)) => {
+                    return Err(FileError::Protocol("file_meta or DATA in answer to a FilePut".into()));
+                }
+            }
+        }
+    }
+
+    /// The capability check, then the request frame.
+    async fn start_file_op(&mut self, req: &HandsRequest) -> Result<(), FileError> {
+        if !self.supports_file_transfer() {
+            return Err(FileError::Unsupported);
+        }
+        self.send_json(req).await.map_err(FileError::Send)
     }
 
     /// Hang up with an empty reason: a close frame, the handshake drained for at most

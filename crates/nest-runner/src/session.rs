@@ -17,13 +17,13 @@ use std::time::Duration;
 
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
-use nest_protocol::control::{AgentToRunner, HandsOutcome, RunnerHello, RunnerToAgent, ToolCall};
+use nest_protocol::control::{AgentToRunner, FileUploadOutcome, HandsOutcome, MAX_FILE_CHUNK_BYTES, RunnerHello, RunnerToAgent, ToolCall};
 use nest_protocol::model::{self, AgentEvent, AgentEventBody, SessionId, Seq, error_codes};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-use crate::runtime::{Agent, AgentCmd, Outbound, Runtime};
+use crate::runtime::{Agent, AgentCmd, Outbound, Runtime, Upload};
 use crate::tailer::Tailer;
 
 /// Flush an event batch early at this size.
@@ -112,6 +112,13 @@ struct State {
     checks: Vec<RunnerToAgent>,
     /// This connection's `hello_ack` said `rule_approvals`.
     rule_approvals: bool,
+    /// This connection's `hello_ack` said `files`: `file_upload` may go out.
+    files: bool,
+    /// Uploads to send, each with the offset of its next chunk; one chunk per turn of the loop,
+    /// so a 25 MiB file never holds up acks and events.
+    uploads: VecDeque<(Arc<Upload>, u64)>,
+    /// Uploads sent whole, waiting for `file_uploaded`: a reconnect sends them again from 0.
+    sent_uploads: Vec<Arc<Upload>>,
     /// Set by `Close`: give up at this instant.
     close_deadline: Option<tokio::time::Instant>,
     /// When the current connection's hello was acked (cleared before each connection).
@@ -129,6 +136,46 @@ impl State {
 
     fn close(&mut self) {
         self.close_deadline.get_or_insert(tokio::time::Instant::now() + CLOSE_FLUSH);
+    }
+
+    /// A new connection: every upload not answered yet starts over from offset 0, with its `call`
+    /// (AgentDO answers a call that already produced a file with that file).
+    fn restart_uploads(&mut self) {
+        let sent = std::mem::take(&mut self.sent_uploads);
+        let mut all: VecDeque<(Arc<Upload>, u64)> = sent.into_iter().map(|u| (u, 0)).collect();
+        all.extend(self.uploads.drain(..).map(|(u, _)| (u, 0)));
+        self.uploads = all;
+    }
+
+    /// Stop sending an upload (answered, or its waiter gone).
+    fn forget_upload(&mut self, request: &model::RequestId) {
+        self.uploads.retain(|(u, _)| &u.request != request);
+        self.sent_uploads.retain(|u| &u.request != request);
+    }
+
+    /// The next `file_upload` chunk of the first upload, advancing it; `None` when there is none.
+    fn next_chunk(&mut self) -> Option<RunnerToAgent> {
+        let (u, offset) = self.uploads.front_mut()?;
+        let size = u.data.len() as u64;
+        let end = (*offset + MAX_FILE_CHUNK_BYTES as u64).min(size);
+        let m = RunnerToAgent::FileUpload {
+            request: u.request.clone(),
+            call: u.call.clone(),
+            name: u.name.clone(),
+            size,
+            media_type: u.media_type.clone(),
+            sha256: u.sha256.clone(),
+            offset: *offset,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&u.data[*offset as usize..end as usize]),
+            last: end == size,
+        };
+        if end == size {
+            let (u, _) = self.uploads.pop_front().expect("just looked");
+            self.sent_uploads.push(u);
+        } else {
+            *offset = end;
+        }
+        Some(m)
     }
 
     /// AgentDO has every reliable message up to `up_to` (an `ack`, or a `hello_ack`'s `last_seq`):
@@ -212,6 +259,9 @@ impl Session {
             Outbound::ApprovalCheck { request, call, tool, input, cache_version } => {
                 st.checks.push(RunnerToAgent::ApprovalCheck { request, call, tool, input, cache_version })
             }
+            // Whether it can go out is the next `hello_ack`'s to say.
+            Outbound::FileUpload(u) => st.uploads.push_back((u, 0)),
+            Outbound::ForgetUpload(request) => st.forget_upload(&request),
             Outbound::ToolsListRequest(_) | Outbound::Reconnect => {}
             Outbound::SetTranscript(p) => self.tailer.set_path(p),
             Outbound::SetSession(s) => self.session = Some(s),
@@ -259,8 +309,9 @@ impl Session {
             local_bytes: self.tailer.local_bytes(),
             last_seq: (st.last_in > 0).then_some(Seq(st.last_in)),
             tools_changed: true,
-            // Not yet: this runner neither puts inbox files in the sandbox nor publishes files.
-            files: false,
+            // Inbox files are put in the sandbox (or a line says why not), and `publish_file` is
+            // offered once a `hello_ack` says `files`.
+            files: true,
         });
         tx.send(text(&hello)?).await?;
         let ack = loop {
@@ -271,8 +322,8 @@ impl Session {
                 Some(Err(e)) => return Err(e.into()),
             }
         };
-        let (durable, peer_last, rule_approvals) = match ack {
-            AgentToRunner::HelloAck { durable_bytes, last_seq, rule_approvals, .. } => (durable_bytes, last_seq.map(|s| s.0).unwrap_or(0), rule_approvals),
+        let (durable, peer_last, rule_approvals, files) = match ack {
+            AgentToRunner::HelloAck { durable_bytes, last_seq, rule_approvals, files, .. } => (durable_bytes, last_seq.map(|s| s.0).unwrap_or(0), rule_approvals, files),
             AgentToRunner::Error { error } => {
                 if error.code == error_codes::STALE_EPOCH {
                     self.agent.command(AgentCmd::StaleEpoch);
@@ -294,6 +345,16 @@ impl Session {
         self.agent.rule_approvals.store(rule_approvals, std::sync::atomic::Ordering::SeqCst);
         for check in std::mem::take(&mut st.checks) {
             self.send_check(st, &mut tx, check).await?;
+        }
+        st.files = files;
+        self.agent.set_files_accepted(files);
+        st.restart_uploads();
+        if !files {
+            // An AgentDO that doesn't take files (a rollback): never sent, or it would refuse the
+            // message as invalid and the runner would reconnect.
+            for (u, _) in std::mem::take(&mut st.uploads) {
+                self.agent.resolve_upload(&u.request, no_files());
+            }
         }
         if let Some(o) = self.opened.take() {
             let _ = o.send(());
@@ -360,6 +421,9 @@ impl Session {
                         Outbound::ApprovalCheck { request, call, tool, input, cache_version } => {
                             self.send_check(st, &mut tx, RunnerToAgent::ApprovalCheck { request, call, tool, input, cache_version }).await?;
                         }
+                        Outbound::FileUpload(u) if st.files => st.uploads.push_back((u, 0)),
+                        Outbound::FileUpload(u) => self.agent.resolve_upload(&u.request, no_files()),
+                        Outbound::ForgetUpload(request) => st.forget_upload(&request),
                         Outbound::SetTranscript(p) => self.tailer.set_path(p),
                         Outbound::SetSession(s) => self.session = Some(s),
                         Outbound::Reconnect => {
@@ -371,6 +435,15 @@ impl Session {
                             self.flush_tail(&mut tx).await?;
                             self.flush_events(st, &mut tx).await?;
                         }
+                    }
+                }
+                _ = std::future::ready(()), if st.files && !st.uploads.is_empty() => {
+                    let waited = st.uploads.front().is_some_and(|(u, _)| self.agent.awaits_upload(&u.request));
+                    if !waited {
+                        let request = st.uploads.front().map(|(u, _)| u.request.clone()).expect("not empty");
+                        st.forget_upload(&request);
+                    } else if let Some(chunk) = st.next_chunk() {
+                        tx.send(text(&chunk)?).await?;
                     }
                 }
                 _ = batch_tick.tick() => self.flush_events(st, &mut tx).await?,
@@ -440,9 +513,16 @@ impl Session {
         let a = &self.agent;
         match msg {
             AgentToRunner::RunTurn { turn, input, .. } => a.command(AgentCmd::RunTurn { turn, input }),
-            AgentToRunner::Inbox { message, .. } => a.command(AgentCmd::Inbox(message)),
+            AgentToRunner::Inbox { message, .. } => {
+                // Its files start on their way into the sandbox now, so a hook finds them there.
+                crate::files::prefetch_inbox(a, &self.rt.cfg);
+                a.command(AgentCmd::Inbox(message))
+            }
             AgentToRunner::Interrupt { turn, .. } => a.command(AgentCmd::Interrupt { turn }),
-            AgentToRunner::CacheUpdate { cache, .. } => a.set_cache(cache),
+            AgentToRunner::CacheUpdate { cache, .. } => {
+                a.set_cache(cache);
+                crate::files::prefetch_inbox(a, &self.rt.cfg);
+            }
             AgentToRunner::ToolResult { call, outcome, .. } => a.resolve_call(&call, outcome),
             AgentToRunner::ToolsList { request, tools } => a.resolve_tools(&request, tools),
             AgentToRunner::ToolsChanged {} => a.tools_changed(),
@@ -456,8 +536,10 @@ impl Session {
                 a.resolve_hands(&request, outcome);
             }
             AgentToRunner::ApprovalChecked { request, outcome } => a.resolve_check(&request, Some(outcome)),
-            // Answers a `file_upload`, which this runner never sends.
-            AgentToRunner::FileUploaded { .. } => {}
+            AgentToRunner::FileUploaded { request, outcome } => {
+                st.forget_upload(&request);
+                a.resolve_upload(&request, outcome);
+            }
             AgentToRunner::Ack { up_to } => st.acked(up_to.0),
             AgentToRunner::SegmentAck { durable_bytes, .. } => {
                 st.durable = st.durable.max(durable_bytes);
@@ -539,6 +621,13 @@ fn push_event(batch: &mut Vec<AgentEvent>, e: AgentEvent) {
         return;
     }
     batch.push(e);
+}
+
+/// The session's answer for an AgentDO that doesn't take `file_upload`.
+fn no_files() -> FileUploadOutcome {
+    FileUploadOutcome::Error {
+        error: model::ErrorBody { code: error_codes::NOT_IMPLEMENTED.into(), message: "nest's control plane doesn't accept files from this agent now".into(), retryable: true },
+    }
 }
 
 fn text<T: serde::Serialize>(m: &T) -> anyhow::Result<Message> {
@@ -846,6 +935,140 @@ mod resolve_tests {
         tokio::time::timeout(Duration::from_secs(5), watch.changed()).await.expect("tools_changed reached the watcher").unwrap();
         assert!(server.await.unwrap(), "the hello advertised tools_changed");
     }
+    /// One `hello_ack` per connection, in order (`files` each), and what the fake AgentDO saw.
+    struct UploadAgentDo {
+        /// Per connection: the hello's `files`, and each `file_upload` chunk's (request, call,
+        /// offset, decoded length, last).
+        conns: Vec<(bool, Vec<(String, String, u64, usize, bool)>)>,
+        bytes: Vec<u8>,
+    }
+
+    /// A fake AgentDO taking connections in turn with `acks[i]` as the `hello_ack.files` of the
+    /// i-th. With `drop_first`, it closes the first connection after the first chunk; on the last
+    /// connection it answers the upload's last chunk with `fil_up`.
+    async fn upload_agentdo(listener: TcpListener, acks: Vec<bool>, drop_first: bool) -> UploadAgentDo {
+        let mut out = UploadAgentDo { conns: Vec::new(), bytes: Vec::new() };
+        let n = acks.len();
+        for (i, files) in acks.into_iter().enumerate() {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let (mut wtx, mut wrx) = ws.split();
+            let (mut hello_files, mut chunks) = (false, Vec::new());
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(if i + 1 == n { 10 } else { 3 });
+            loop {
+                let m = tokio::select! {
+                    m = wrx.next() => m,
+                    _ = tokio::time::sleep_until(deadline) => break,
+                };
+                let Some(Ok(Message::Text(t))) = m else { break };
+                match serde_json::from_str::<RunnerToAgent>(&t).unwrap() {
+                    RunnerToAgent::Hello(h) => {
+                        hello_files = h.files;
+                        let ack = AgentToRunner::HelloAck { protocol_version: 1, durable_bytes: 0, last_seq: None, rule_approvals: false, files };
+                        wtx.send(Message::Text(serde_json::to_string(&ack).unwrap().into())).await.unwrap();
+                    }
+                    RunnerToAgent::FileUpload { request, call, name, size, sha256, offset, data_b64, last, .. } => {
+                        let data = base64::engine::general_purpose::STANDARD.decode(data_b64).unwrap();
+                        chunks.push((request.0.clone(), call.0.clone(), offset, data.len(), last));
+                        if offset == 0 {
+                            out.bytes.clear();
+                        }
+                        out.bytes.extend_from_slice(&data);
+                        if drop_first && i == 0 {
+                            break;
+                        }
+                        if last && i + 1 == n {
+                            let file = nest_protocol::control::FileRef { id: model::FileId("fil_up".into()), name, size, media_type: None, sha256 };
+                            let m = AgentToRunner::FileUploaded { request, outcome: FileUploadOutcome::Ok { file } };
+                            wtx.send(Message::Text(serde_json::to_string(&m).unwrap().into())).await.unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.conns.push((hello_files, chunks));
+        }
+        out
+    }
+
+    fn upload_session(agent_id: &str, url: String) -> (Arc<Runtime>, Arc<Agent>) {
+        let rt = Runtime::new(Config { batch_interval: Duration::from_millis(50), tail_interval: Duration::from_millis(50), ..Config::default() });
+        let (ctx, _crx) = mpsc::unbounded_channel();
+        let (otx, orx) = mpsc::unbounded_channel();
+        let agent = Agent::new(AgentId(agent_id.into()), Epoch(1), std::env::temp_dir(), None, vec![], 0, ctx, otx);
+        let transcript = std::env::temp_dir().join(format!("nest-session-test-{}.jsonl", uuid::Uuid::new_v4().simple()));
+        let _opened = spawn(rt.clone(), agent.clone(), url, transcript, None, orx);
+        (rt, agent)
+    }
+
+    fn upload(data: Vec<u8>) -> Upload {
+        Upload {
+            request: model::RequestId(format!("req_{}", uuid::Uuid::new_v4().simple())),
+            call: model::CallId("cal_pubt".into()),
+            name: "r.bin".into(),
+            media_type: None,
+            sha256: nest_hands_client::sha256_hex(&data),
+            data,
+        }
+    }
+
+    /// The hello says `files`; a file goes out in chunks of at most 1 MiB, in order from 0, `last`
+    /// on the final one only; and AgentDO's `file_uploaded` reaches the waiter. A connection lost
+    /// mid-upload restarts it from offset 0 on the next, with the same call and request.
+    #[tokio::test]
+    async fn an_upload_goes_in_chunks_and_restarts_from_zero_after_a_reconnect() {
+        let data: Vec<u8> = (0..(5usize << 19) + 3).map(|i| (i % 253) as u8).collect();
+        for drop_first in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/v1/agents/agt_up/session", listener.local_addr().unwrap());
+            let acks = if drop_first { vec![true, true] } else { vec![true] };
+            let server = tokio::spawn(upload_agentdo(listener, acks, drop_first));
+            let (rt, agent) = upload_session("agt_up", url);
+            let mut tools = agent.watch_tools();
+            rt.host_token.send_replace(Some(Secret("tok".into())));
+            tokio::time::timeout(Duration::from_secs(5), tools.changed()).await.expect("files accepted: the tools changed").unwrap();
+            assert!(agent.accepts_files());
+            let u = upload(data.clone());
+            let request = u.request.0.clone();
+            let got = agent.upload_file(u, Duration::from_secs(20)).await;
+            assert!(matches!(&got, Ok(FileUploadOutcome::Ok { file }) if file.id.0 == "fil_up"), "{got:?}");
+            let seen = server.await.unwrap();
+            assert!(seen.conns.iter().all(|(files, _)| *files), "every hello says files");
+            let last = &seen.conns.last().unwrap().1;
+            let offsets: Vec<(u64, usize, bool)> = last.iter().map(|c| (c.2, c.3, c.4)).collect();
+            assert_eq!(offsets, [(0, 1 << 20, false), (1 << 20, 1 << 20, false), (2 << 20, (1 << 19) + 3, true)], "drop_first {drop_first}");
+            assert_eq!(seen.bytes, data, "the bytes AgentDO put together");
+            if drop_first {
+                let first = &seen.conns[0].1;
+                assert_eq!(first.len(), 1, "the first connection got one chunk before it dropped");
+                assert!(last.iter().chain(first).all(|c| c.0 == request && c.1 == "cal_pubt"), "the same request and call: {seen:?}", seen = seen.conns);
+            }
+        }
+    }
+
+    /// An AgentDO that doesn't take files (`hello_ack` without it, a rollback): `publish_file` isn't
+    /// offered, and an upload made anyway is answered at once and never sent.
+    #[tokio::test]
+    async fn an_agentdo_without_files_is_sent_no_upload() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/v1/agents/agt_nf/session", listener.local_addr().unwrap());
+        let server = tokio::spawn(upload_agentdo(listener, vec![false], false));
+        let (rt, agent) = upload_session("agt_nf", url);
+        agent.set_files_accepted(true); // what an earlier connection said
+        let waiter = {
+            let a = agent.clone();
+            tokio::spawn(async move { a.upload_file(upload(vec![1, 2, 3]), Duration::from_secs(20)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        rt.host_token.send_replace(Some(Secret("tok".into())));
+        let got = tokio::time::timeout(Duration::from_secs(5), waiter).await.expect("answered at once").unwrap();
+        assert!(matches!(&got, Ok(FileUploadOutcome::Error { error }) if error.message.contains("doesn't accept files")), "{got:?}");
+        assert!(!agent.accepts_files(), "the hello_ack's word wins");
+        let seen = server.await.unwrap();
+        assert!(seen.conns[0].0, "the hello says files");
+        assert!(seen.conns[0].1.is_empty(), "an upload went to an AgentDO that doesn't take files");
+    }
+
     #[test]
     fn the_receivers_seq_rule() {
         assert_eq!(classify(0, 57), InSeq::Next, "a lineage's first message is its baseline");

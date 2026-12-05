@@ -1034,6 +1034,11 @@ impl HandsOutcome {
 pub struct TurnInput {
     pub kind: TurnInputKind,
     pub text: String,
+    /// An inbox turn's files (a message that arrived between turns, or requeued ones): put in the
+    /// sandbox before the turn starts, like [`InboxMessage::files`]. Sent only to a runner whose
+    /// hello had `files`; `text` already has a line for each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileDelivery>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

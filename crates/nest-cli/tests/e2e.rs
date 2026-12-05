@@ -368,7 +368,7 @@ impl Harness {
 
     async fn run_turn(&self, turn: &str, text: &str) {
         let (turn, text) = (TurnId(turn.into()), text.to_string());
-        self.agentdo.send(|seq| AgentToRunner::RunTurn { seq, turn, input: TurnInput { kind: TurnInputKind::User, text } }).await;
+        self.agentdo.send(|seq| AgentToRunner::RunTurn { seq, turn, input: TurnInput { kind: TurnInputKind::User, text, files: vec![] } }).await;
     }
 
     fn runs(&self) -> Vec<Value> {

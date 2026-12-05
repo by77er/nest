@@ -1,11 +1,13 @@
 //! Test doubles shared by this crate's unit tests and the end-to-end tests in `nest-cli`.
 //! Not part of the runner's behavior.
 
+use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nest_protocol::guest::{self, HandsDetail, HandsOp, HandsRequest, HandsResponse, HandsResult, ToolContent};
+use nest_protocol::guest::frame::Kind;
+use nest_protocol::guest::{self, FILE_DATA_FRAME_MAX, HandsDetail, HandsOp, HandsRequest, HandsResponse, HandsResult, ToolContent};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 use tokio::sync::Mutex;
@@ -38,12 +40,18 @@ pub struct GuestLog {
     busy_left: usize,
     /// A paused VM: `CONNECT` is read and answered only once this is cleared.
     pub frozen: bool,
+    /// The sandbox's files, by the path a request names (`FileGet`, `FilePut`).
+    pub files: HashMap<String, Vec<u8>>,
+    /// The next `FileGet`s announce a digest their bytes don't have (a file changed while read).
+    pub corrupt_gets: usize,
 }
 
 /// A fake guest agent behind a hybrid-vsock-style unix socket (`CONNECT 1025\n` → `OK n\n`).
 ///
 /// Bash behavior: `sleep …` blocks until cancelled (or hangup); `hangup` closes the connection
 /// without any reply (a guest that died mid-call); anything else prints `ran: <command>`.
+/// `FileGet` and `FilePut` act on [`GuestLog::files`] as the contract says (`no_clobber` answers
+/// before reading the bytes); whether a host may send them is the gateway's capabilities' to say.
 pub struct FakeGuest {
     pub path: String,
     log: Arc<Mutex<GuestLog>>,
@@ -83,6 +91,21 @@ impl FakeGuest {
     /// The guest's shared state, for a task that thaws it later (`frozen`).
     pub fn log_handle(&self) -> Arc<Mutex<GuestLog>> {
         self.log.clone()
+    }
+
+    /// Put a file in the fake sandbox.
+    pub async fn put_file(&self, path: &str, data: Vec<u8>) {
+        self.log.lock().await.files.insert(path.into(), data);
+    }
+
+    /// A file in the fake sandbox.
+    pub async fn file(&self, path: &str) -> Option<Vec<u8>> {
+        self.log.lock().await.files.get(path).cloned()
+    }
+
+    /// The next `n` `FileGet`s announce a wrong digest.
+    pub async fn corrupt_gets(&self, n: usize) {
+        self.log.lock().await.corrupt_gets = n;
     }
 
     /// Freeze or thaw the guest as a paused VM is: while frozen, a `CONNECT` gets no answer
@@ -131,6 +154,55 @@ async fn serve(mut s: tokio::net::UnixStream, log: Arc<Mutex<GuestLog>>) {
         }
     }
     let reply = match &req.op {
+        HandsOp::FileGet(g) => {
+            let (data, corrupt) = {
+                let mut l = log.lock().await;
+                let corrupt = l.corrupt_gets > 0;
+                l.corrupt_gets = l.corrupt_gets.saturating_sub(1);
+                (l.files.get(&g.file_path).cloned(), corrupt)
+            };
+            let Some(data) = data else {
+                return reply_file(&mut s, call_id, true, &format!("{}: no such file", g.file_path), HandsDetail::FileGet { path: g.file_path.clone(), size: 0 }).await;
+            };
+            if data.len() as u64 > g.max_bytes {
+                let text = format!("{} is {} bytes, over the {}-byte limit", g.file_path, data.len(), g.max_bytes);
+                return reply_file(&mut s, call_id, true, &text, HandsDetail::FileGet { path: g.file_path.clone(), size: 0 }).await;
+            }
+            let sha256 = if corrupt { "0".repeat(64) } else { nest_hands_client::sha256_hex(&data) };
+            let meta = HandsResponse::FileMeta { call_id: call_id.clone(), size: data.len() as u64, sha256, media_type: None };
+            if framing::write_guest_json(&mut s, &meta).await.is_err() {
+                return;
+            }
+            for chunk in data.chunks(FILE_DATA_FRAME_MAX) {
+                // A host that read only the meta hangs up here.
+                if s.write_all(&guest::frame::encode(Kind::Data, chunk).unwrap()).await.is_err() {
+                    return;
+                }
+            }
+            let path = g.file_path.replace('~', "/home/sandbox");
+            return reply_file(&mut s, call_id, false, "read", HandsDetail::FileGet { path, size: data.len() as u64 }).await;
+        }
+        HandsOp::FilePut(p) => {
+            let exists = log.lock().await.files.contains_key(&p.file_path);
+            if exists && p.no_clobber {
+                // Answered before the bytes, as the guest may.
+                let text = format!("{} already exists", p.file_path);
+                return reply_file(&mut s, call_id, true, &text, HandsDetail::FilePut { path: p.file_path.clone(), size: 0 }).await;
+            }
+            let mut data = Vec::new();
+            while (data.len() as u64) < p.size {
+                let Ok(f) = framing::read_guest(&mut s).await else { return };
+                if f.kind != Kind::Data {
+                    return;
+                }
+                data.extend_from_slice(&f.payload);
+            }
+            if nest_hands_client::sha256_hex(&data) != p.sha256 || data.len() as u64 != p.size {
+                return reply_file(&mut s, call_id, true, "sha256 mismatch", HandsDetail::FilePut { path: p.file_path.clone(), size: 0 }).await;
+            }
+            log.lock().await.files.insert(p.file_path.clone(), data);
+            return reply_file(&mut s, call_id, false, "written", HandsDetail::FilePut { path: p.file_path.clone(), size: p.size }).await;
+        }
         HandsOp::Bash(b) if b.command.starts_with("hangup") => return,
         HandsOp::Bash(b) if b.command.starts_with("sleep") => {
             let _ = framing::write_guest_json(&mut s, &HandsResponse::Started { call_id: call_id.clone() }).await;
@@ -150,6 +222,11 @@ async fn serve(mut s: tokio::net::UnixStream, log: Arc<Mutex<GuestLog>>) {
         },
     };
     let _ = framing::write_guest_json(&mut s, &reply).await;
+}
+
+async fn reply_file(s: &mut tokio::net::UnixStream, call_id: String, is_error: bool, text: &str, detail: HandsDetail) {
+    let result = HandsResult { is_error, content: vec![ToolContent::Text { text: text.into() }], detail };
+    let _ = framing::write_guest_json(s, &HandsResponse::Result { call_id, result }).await;
 }
 
 fn bash(text: &str, is_error: bool, interrupted: bool) -> HandsResult {
@@ -215,6 +292,20 @@ pub mod gateway {
         /// A sandbox whose guest is up (version 1), with these clients attached.
         pub fn add_sandbox(&self, sandbox: &str, epoch: u64, vsock_uds_path: &str, clients: &[&str]) {
             Self::configure(&self.state, sandbox, epoch, vsock_uds_path, clients);
+        }
+
+        /// [`Self::add_sandbox`] with a guest advertising `capabilities` (`file_transfer`).
+        pub fn add_sandbox_with(&self, sandbox: &str, epoch: u64, vsock_uds_path: &str, clients: &[&str], capabilities: &[&str]) {
+            self.state.upsert_sandbox(
+                SandboxId(sandbox.into()),
+                Epoch(epoch),
+                PathBuf::from(vsock_uds_path),
+                clients.iter().map(|c| c.to_string()).collect::<BTreeSet<_>>(),
+                Some(GuestInfo {
+                    protocol_version: nest_protocol::guest::PROTOCOL_VERSION,
+                    capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
+                }),
+            );
         }
 
         /// A sandbox still booting: no guest info, so binds get `busy` until [`Self::configure`].

@@ -505,7 +505,12 @@ export const RunnerToAgentVariants = [
 export const RunnerToAgent = z.discriminatedUnion("type", RunnerToAgentVariants);
 export type RunnerToAgent = z.output<typeof RunnerToAgent>;
 
-export const TurnInput = z.object({ kind: TurnInputKind, text: z.string() });
+export const TurnInput = z.object({
+  kind: TurnInputKind,
+  text: z.string(),
+  /** An inbox turn's files, put in the sandbox before the turn starts; sent only to a runner whose hello had `files`. */
+  files: z.array(FileDelivery).optional(),
+});
 export type TurnInput = z.output<typeof TurnInput>;
 
 export const InboxMessage = z.object({

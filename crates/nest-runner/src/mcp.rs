@@ -1,5 +1,6 @@
-//! The `nest mcp` bridge server: `tools/list` = hands tools (when bound) + AgentDO's platform
-//! tools; `tools/call` routes hands → the sandbox's gateway, everything else → AgentDO relay.
+//! The `nest mcp` bridge server: `tools/list` = hands tools (when bound), `publish_file` (when
+//! bound and AgentDO takes files) + AgentDO's platform tools; `tools/call` routes hands → the
+//! sandbox's gateway, `publish_file` → [`crate::files`], everything else → AgentDO relay.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -11,6 +12,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::files::{self, PUBLISH_FILE};
 use crate::framing;
 use crate::hands;
 use crate::runtime::{Agent, Runtime};
@@ -26,14 +28,26 @@ pub fn hands_tools() -> &'static [McpToolDef] {
     })
 }
 
-/// Tools for an agent right now: hands for any agent with a bound sandbox, whatever its template.
+/// Whether this agent has the runner's `publish_file` now: it has hands, and its AgentDO's last
+/// `hello_ack` said `files`.
+pub fn offers_publish(agent: &Agent) -> bool {
+    agent.hands.is_some() && agent.accepts_files()
+}
+
+/// Tools for an agent right now: hands for any agent with a bound sandbox, whatever its template,
+/// and `publish_file` when [`offers_publish`].
 pub async fn list(rt: &Runtime, agent: &Agent) -> Vec<McpToolDef> {
     let mut tools = Vec::new();
     if agent.hands.is_some() {
         tools.extend(hands_tools().iter().cloned());
     }
+    let publish = offers_publish(agent);
+    if publish {
+        tools.push(files::tool_def());
+    }
     let platform = agent.platform_tools(rt.cfg.tools_list_timeout).await;
-    tools.extend(platform.iter().filter(|t| !HANDS_TOOLS.contains(&t.name.as_str())).map(McpToolDef::from));
+    let ours = |name: &str| HANDS_TOOLS.contains(&name) || (publish && name == PUBLISH_FILE);
+    tools.extend(platform.iter().filter(|t| !ours(&t.name)).map(McpToolDef::from));
     tools
 }
 
@@ -138,6 +152,10 @@ async fn call(
         let call_id = tool_use_id.unwrap_or_else(|| format!("hc_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]));
         let result = hands::call(agent, call_id, op, cancel).await;
         McpBridgeResponse::ToolsCall { id, result }
+    } else if name == PUBLISH_FILE && offers_publish(agent) {
+        // Cancelled like a hands call (the bridge's cancel, a hard interrupt).
+        let result = files::publish(&rt.cfg, agent, arguments, cancel).await;
+        McpBridgeResponse::ToolsCall { id, result }
     } else {
         let result = agent.platform_call(name, arguments, rt.cfg.tool_call_timeout).await;
         McpBridgeResponse::ToolsCall { id, result }
@@ -177,8 +195,21 @@ mod tests {
         // Platform tools: exactly what AgentDO lists, in its order (a hands name in it isn't listed twice).
         let mut want = hands.clone();
         want.extend(["spawn_agent".to_string(), "notify".to_string()]);
-        assert_eq!(names(list(&rt, &agent(bound, &["spawn_agent", "Bash", "notify"])).await), want);
+        assert_eq!(names(list(&rt, &agent(bound.clone(), &["spawn_agent", "Bash", "notify"])).await), want);
         assert_eq!(names(list(&rt, &agent(None, &["emit"])).await), vec!["emit".to_string()]);
+
+        // `publish_file` comes with hands and an AgentDO that takes files, after the hands tools;
+        // without either, a platform tool of that name is AgentDO's as before.
+        let a = agent(bound.clone(), &["publish_file", "notify"]);
+        assert_eq!(names(list(&rt, &a).await), [hands.clone(), vec!["publish_file".into(), "notify".into()]].concat());
+        a.set_files_accepted(true);
+        assert_eq!(names(list(&rt, &a).await), [hands.clone(), vec!["publish_file".into(), "notify".into()]].concat(), "listed once");
+        let a = agent(bound, &[]);
+        a.set_files_accepted(true);
+        assert_eq!(names(list(&rt, &a).await).last().map(String::as_str), Some("publish_file"));
+        let a = agent(None, &[]);
+        a.set_files_accepted(true);
+        assert!(list(&rt, &a).await.is_empty(), "no hands: nothing to publish from");
     }
 
     /// Every change is passed to the bridge connection as `tools_changed{}` (what `nest mcp` turns

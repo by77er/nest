@@ -191,8 +191,14 @@ pub async fn decide(rt: &Runtime, req: &HookDecisionRequest) -> Answer {
         }
         // A subagent's tool call (its input names `agent_id`) gets nothing: the context would reach
         // the subagent, not the main loop (checked on Claude Code 2.1.316), yet count as delivered.
-        "PostToolUse" if req.input.get("agent_id").is_none() => return tool_boundary(&agent),
-        "Stop" => return stop(&agent, &req.input),
+        "PostToolUse" if req.input.get("agent_id").is_none() => {
+            crate::files::prefetch_inbox(&agent, &rt.cfg);
+            return tool_boundary(&agent);
+        }
+        "Stop" => {
+            crate::files::prefetch_inbox(&agent, &rt.cfg);
+            return stop(&agent, &req.input);
+        }
         "SessionStart" => session_start(&agent, &req.input),
         _ => HookOutput::default(),
     };

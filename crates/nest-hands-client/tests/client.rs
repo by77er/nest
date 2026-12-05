@@ -929,3 +929,32 @@ async fn close_sends_a_close_frame_and_a_drop_hangs_up_without_one() {
         .unwrap();
     assert_eq!(seen, None, "a drop is a hangup with no close frame");
 }
+
+/// A file op goes only to a guest advertising `file_transfer`: with the `bound.json` guest (which
+/// doesn't), `file_get`, `file_stat` and `file_put` are refused before any frame leaves, so the
+/// first frame the echoing gateway returns is the one sent after them. A `DATA` frame reaches
+/// `recv_frame` as bytes, and `recv_json` still refuses one (model tools never carry bytes).
+#[tokio::test]
+async fn file_ops_need_the_capability_and_data_frames_pass_only_through_recv_frame() {
+    use nest_hands_client::{FileError, Incoming};
+    use nest_protocol::guest::{FileGetInput, FilePutInput, HandsOp, HandsRequest};
+    use nest_protocol::model::{AgentId, Epoch};
+    let gw = gateway(Mode::Echo).await;
+    let mut conn = open(&target(&gw.url, None), &opts()).await.unwrap();
+    assert!(!conn.supports_file_transfer());
+    let req = |op| HandsRequest { protocol_version: 1, call_id: "hf_1".into(), agent_id: AgentId("agt_1".into()), epoch: Epoch(4), op };
+    let get = req(HandsOp::FileGet(FileGetInput { file_path: "/a".into(), max_bytes: 10 }));
+    assert!(matches!(conn.file_get(&get).await, Err(FileError::Unsupported)));
+    assert!(matches!(conn.file_stat(&get).await, Err(FileError::Unsupported)));
+    let put = req(HandsOp::FilePut(FilePutInput { file_path: "/a".into(), size: 1, sha256: "x".into(), no_clobber: true }));
+    let e = conn.file_put(&put, b"a").await.unwrap_err();
+    assert!(matches!(e, FileError::Unsupported));
+    assert_eq!(e.to_string(), "this sandbox's guest is too old to transfer files");
+    conn.send_data(b"after").await.unwrap();
+    match conn.recv_frame::<serde_json::Value>().await.unwrap() {
+        Some(Incoming::Data(b)) => assert_eq!(b, b"after", "nothing was sent before it"),
+        other => panic!("{other:?}"),
+    }
+    conn.send_data(b"bytes").await.unwrap();
+    assert!(matches!(conn.recv_json::<serde_json::Value>().await, Err(RecvError::Protocol(_))));
+}

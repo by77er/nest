@@ -366,7 +366,7 @@ mod tests {
     }
 
     fn run(id: &str) -> Input {
-        Input::RunTurn { turn: TurnId(id.into()), input: TurnInput { kind: TurnInputKind::User, text: format!("go {id}") } }
+        Input::RunTurn { turn: TurnId(id.into()), input: TurnInput { kind: TurnInputKind::User, text: format!("go {id}"), files: vec![] } }
     }
 
     fn result(is_error: bool) -> Input {
