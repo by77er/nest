@@ -8,7 +8,9 @@ import { clientSender, OPERATOR_SENDER } from "./lib/senders";
 import { asNestError, errorResponse, json, NestError, newId, timingSafeEqual } from "./lib/util";
 import { checkHealth, healthProbes } from "./lib/health";
 import { CONFIG_DIGEST } from "./lib/build";
-import { EnrollRequest, LaunchConfig, ToolRule } from "./protocol/control";
+import { EnrollRequest, LaunchConfig, MAX_FILE_BYTES, MAX_INBOX_FILES, ToolRule } from "./protocol/control";
+import { createHash } from "node:crypto";
+import { contentDisposition, FILE_ID, fileKey, mediaType } from "./lib/files";
 import { Capability, CatalogName, EntryName, OperatorOverrides, RemovedRepoFields, type SpawnerOverrides, type Template, TemplateInput } from "./lib/spec";
 import { cellIdleTtlMs, MIN_IDLE_TTL_MS, OPERATOR_ENDER } from "./lib/lifetimes";
 import {
@@ -189,6 +191,70 @@ function requestId(req: Request, fromBody: string | undefined): string | undefin
   const id = fromBody ?? header;
   if (id !== undefined && (id.length === 0 || id.length > 128)) throw new NestError(ErrorCodes.INVALID_MESSAGE, "request id must be 1-128 characters");
   return id === undefined ? undefined : `api/${id}`;
+}
+
+const unknownFile = () => new NestError(ErrorCodes.NOT_FOUND, "unknown file", 404);
+const tooLarge = (what: string) => new NestError(ErrorCodes.TOO_LARGE, `${what} is over the ${MAX_FILE_BYTES}-byte limit`, 413);
+
+/**
+ * `POST /v1/agents/<id>/files?name=`: the raw body into R2 at `files/<agent>/<fil>`, its SHA-256 computed on the
+ * way. AgentDO reserves the file first (an `Idempotency-Key` it has seen answers that file, body unread) and
+ * commits it once the object is there; one it can no longer commit (the agent ended) is deleted again. A
+ * stated length streams straight into R2; a chunked body is read whole (at most `MAX_FILE_BYTES`) first.
+ */
+async function uploadFile(c: { env: Env; caller: Caller; req: Request; url: URL; p: { agent: string } }): Promise<Response> {
+  const name = c.url.searchParams.get("name");
+  if (!name || name.length > 1024) throw new NestError(ErrorCodes.INVALID_MESSAGE, "?name= (1-1024 characters) is required");
+  const lenHeader = c.req.headers.get("content-length");
+  const declared = lenHeader === null ? null : Number(lenHeader);
+  if (declared !== null && (!Number.isSafeInteger(declared) || declared < 0)) throw new NestError(ErrorCodes.INVALID_MESSAGE, "bad content-length");
+  if (declared !== null && declared > MAX_FILE_BYTES) throw tooLarge(`a ${declared}-byte file`);
+  const key = c.req.headers.get("idempotency-key") ?? undefined;
+  if (key !== undefined && (key.length === 0 || key.length > 128)) throw new NestError(ErrorCodes.INVALID_MESSAGE, "Idempotency-Key must be 1-128 characters");
+  const media = mediaType(c.req.headers.get("content-type"));
+  const a = await ownAgent(c, c.p.agent);
+  const r = await newMethod("AgentDO.reserveFile", () => a.reserveFile(name, media, key));
+  if (r.file) {
+    await c.req.body?.cancel();
+    return json({ file: r.file }, 201);
+  }
+  const r2key = fileKey(c.p.agent, r.id);
+  const hash = createHash("sha256");
+  let size = 0;
+  let over = false;
+  const counted = (c.req.body ?? new Response(new Uint8Array(0)).body!).pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, ctl) {
+      size += chunk.byteLength;
+      if (size > MAX_FILE_BYTES) {
+        over = true;
+        ctl.error(tooLarge("the body"));
+        return;
+      }
+      hash.update(chunk);
+      ctl.enqueue(chunk);
+    },
+  }));
+  try {
+    let body: ReadableStream | ArrayBuffer;
+    if (declared !== null) {
+      const fixed = new FixedLengthStream(declared);
+      counted.pipeTo(fixed.writable).catch(() => {});
+      body = fixed.readable;
+    } else {
+      body = await new Response(counted).arrayBuffer();
+    }
+    await c.env.BUCKET.put(r2key, body, media ? { httpMetadata: { contentType: media } } : {});
+  } catch (e) {
+    // The reservation is swept (with anything that reached R2) by AgentDO's `files` deadline.
+    if (over) throw tooLarge("the body");
+    throw e;
+  }
+  const file = await newMethod("AgentDO.commitFile", () => a.commitFile(r.id, size, hash.digest("hex")));
+  if (!file) {
+    await c.env.BUCKET.delete(r2key);
+    throw unknownAgent();
+  }
+  return json({ file }, 201);
 }
 
 // --- routing ---------------------------------------------------------------------------------------
@@ -1053,7 +1119,11 @@ export const ROUTES: Route[] = [
   }),
   route({
     method: "POST", path: "/v1/agents/:agent/inbox", auth: "owner", status: 201,
-    body: z.object({ text: z.string(), from: z.string().optional(), interrupt: z.boolean().default(false), request_id: RequestIdField }),
+    body: z.object({
+      text: z.string(), from: z.string().optional(), interrupt: z.boolean().default(false), request_id: RequestIdField,
+      // Files this agent's caller uploaded (`POST /v1/agents/<id>/files`): put in its sandbox, each with a line in the text.
+      files: z.array(z.string()).max(MAX_INBOX_FILES).optional(),
+    }),
     // The caller speaking as itself (`user` for the operator, its id for a client) is trusted; text it relays
     // under another name may not be (it taints).
     run: async (c) => {
@@ -1061,9 +1131,32 @@ export const ROUTES: Route[] = [
       const self = c.caller.kind === "client" ? c.caller.client : OPERATOR_SENDER;
       const from = c.caller.kind === "client" ? clientSender(c.body.from, c.caller.client) : c.body.from ?? self;
       const a = await ownAgent(c, c.p.agent);
-      return { message: await a.postInbox(from, c.body.text, c.body.interrupt, requestId(c.req, c.body.request_id), from !== self) };
+      const rid = requestId(c.req, c.body.request_id);
+      const files = c.body.files ?? [];
+      if (files.length) {
+        return { message: await newMethod("AgentDO.postInboxFiles", () => a.postInboxFiles(from, c.body.text, c.body.interrupt, rid, from !== self, files)) };
+      }
+      return { message: await a.postInbox(from, c.body.text, c.body.interrupt, rid, from !== self) };
     },
   }),
+  // Sandbox files (docs/control-plane/api/clients/#files): the raw bytes in, the bytes out, and the list.
+  route({ method: "POST", path: "/v1/agents/:agent/files", auth: "owner", run: (c) => uploadFile(c) }),
+  route({ method: "GET", path: "/v1/agents/:agent/files", auth: "owner", run: async (c) => {
+    const a = await ownAgent(c, c.p.agent);
+    return { files: await newMethod("AgentDO.listFiles", () => a.listFiles()) };
+  } }),
+  route({ method: "GET", path: "/v1/agents/:agent/files/:file", auth: "owner", run: async (c) => {
+    const a = await ownAgent(c, c.p.agent);
+    const f = FILE_ID.test(c.p.file) ? await newMethod("AgentDO.fileFor", () => a.fileFor(c.p.file)) : null;
+    const obj = f ? await c.env.BUCKET.get(f.r2_key) : null;
+    if (!f || !obj) throw unknownFile();
+    return new Response(obj.body, {
+      headers: {
+        "content-type": f.media_type ?? "application/octet-stream", "content-length": String(obj.size), "x-nest-sha256": f.sha256,
+        "content-disposition": contentDisposition(f.name), "x-content-type-options": "nosniff",
+      },
+    });
+  } }),
   route({ method: "POST", path: "/v1/agents/:agent/interrupt", auth: "owner", run: async (c) => (await ownAgent(c, c.p.agent)).interrupt() }),
   route({
     // An optional host: a brain on a chosen enrolled host (hands still reach the sandbox's gateway); the operator's only.

@@ -4,6 +4,7 @@
 
 import { z } from "zod";
 import type { InboxMessage, TurnInput } from "../protocol/control";
+import type { StoredFiles } from "./files";
 import { addColumn, storedEnum } from "./stored";
 import { newId } from "./util";
 
@@ -56,7 +57,7 @@ export const RECOVERY_MARK = "\nThe turn was:\n";
 
 export interface QueuedTurn {
   turn: string;
-  input: TurnInput;
+  input: TurnInput & StoredFiles;
   /** For a recovery turn, the interrupted turn it continues. */
   recovers: string | null;
 }
@@ -153,7 +154,7 @@ export class TurnQueue {
     if (!next) return undefined;
     this.apply("claim", "turn = ?", next.turn);
     this.sql.exec("UPDATE turns SET started_ms = ? WHERE turn = ?", now, next.turn);
-    return { turn: next.turn, input: JSON.parse(next.input) as TurnInput, recovers: next.recovers };
+    return { turn: next.turn, input: JSON.parse(next.input) as TurnInput & StoredFiles, recovers: next.recovers };
   }
 
   recordHandsEpoch(turn: string, epoch: number): void {
@@ -185,7 +186,7 @@ export class TurnQueue {
   private requeueUnseen(event: InboxEvent, now: number, where = "1", ...args: SqlStorageValue[]): void {
     const unseen = this.sql.exec<{ message: string; request_id: string | null; created_ms: number }>(
       `SELECT message, request_id, created_ms FROM inbox WHERE status = '${INBOX.delivered}' AND (${where}) ORDER BY rowid`, ...args).toArray()
-      .map((r) => ({ message: JSON.parse(r.message) as InboxMessage, request_id: r.request_id, created_ms: r.created_ms }));
+      .map((r) => ({ message: JSON.parse(r.message) as InboxMessage & StoredFiles, request_id: r.request_id, created_ms: r.created_ms }));
     if (unseen.length) {
       const { input, requestId } = requeuedTurn(unseen);
       const ord = unseen.some((r) => r.message.interrupt) ? this.ord("MIN") - 1 : this.ordArrivedAt(Math.min(...unseen.map((r) => r.created_ms)));
@@ -202,7 +203,7 @@ export class TurnQueue {
   recover(turn: string, notes: string[], now = Date.now()): boolean {
     const row = this.sql.exec<{ input: string }>("SELECT input FROM turns WHERE turn = ?", turn).toArray()[0];
     if (!row || this.apply("recover", "turn = ?", turn) === 0) return false;
-    this.insert(recoveryInput(JSON.parse(row.input) as TurnInput, notes), this.ord("MIN") - 1, null, turn, now);
+    this.insert(recoveryInput(JSON.parse(row.input) as TurnInput & StoredFiles, notes), this.ord("MIN") - 1, null, turn, now);
     return true;
   }
 
@@ -250,9 +251,9 @@ export class TurnQueue {
     return this.applyInbox("confirm", "id = ?", id) > 0;
   }
 
-  mirrored(): InboxMessage[] {
+  mirrored(): (InboxMessage & StoredFiles)[] {
     return this.sql.exec<{ message: string }>(`SELECT message FROM inbox WHERE status = '${INBOX.delivered}' ORDER BY rowid`)
-      .toArray().map((r) => JSON.parse(r.message) as InboxMessage);
+      .toArray().map((r) => JSON.parse(r.message) as InboxMessage & StoredFiles);
   }
 
   /**
@@ -301,17 +302,21 @@ export class TurnQueue {
 export const inboxTurnText = (m: Pick<InboxMessage, "from" | "text">) => `Message from ${m.from}: ${m.text}`;
 
 /** Unconfirmed messages as one turn, keyed by the first so it is queued once. */
-export function requeuedTurn(unseen: { message: InboxMessage; request_id: string | null }[]): { input: TurnInput; requestId: string } {
+export function requeuedTurn(unseen: { message: InboxMessage & StoredFiles; request_id: string | null }[]): { input: TurnInput & StoredFiles; requestId: string } {
   const text = unseen.map((r) => inboxTurnText(r.message)).join("\n\n");
   const first = unseen[0]!;
-  return { input: { kind: "inbox", text }, requestId: `${first.request_id ?? first.message.id}/requeued` };
+  // Their files come with them: the turn's text gets their lines and the runner puts them when it is sent.
+  const files = unseen.flatMap((r) => r.message.file_refs ?? []);
+  return { input: { kind: "inbox", text, ...(files.length ? { file_refs: files } : {}) }, requestId: `${first.request_id ?? first.message.id}/requeued` };
 }
 
 /** `notes`, then the original turn's text (once, however often the recovery is itself interrupted). */
-export function recoveryInput(interrupted: TurnInput, notes: string[]): TurnInput {
+export function recoveryInput(interrupted: TurnInput & StoredFiles, notes: string[]): TurnInput & StoredFiles {
   const mark = interrupted.kind === "recovery" ? interrupted.text.indexOf(RECOVERY_MARK) : -1;
   const original = mark >= 0 ? interrupted.text.slice(mark + RECOVERY_MARK.length) : interrupted.text;
-  return { kind: "recovery", text: `${notes.join(" ")}${RECOVERY_MARK}${original}` };
+  // The turn it continues had files: they are its again (the runner puts each at its own path, so twice is harmless).
+  const files = interrupted.file_refs ?? [];
+  return { kind: "recovery", text: `${notes.join(" ")}${RECOVERY_MARK}${original}`, ...(files.length ? { file_refs: files } : {}) };
 }
 
 /**
