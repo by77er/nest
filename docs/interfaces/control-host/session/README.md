@@ -74,7 +74,7 @@ runner                                      AgentDO                          R2
 
 ## Sandbox files
 
-> **AgentDO built** (2026-12-05): AgentDO sends `hello_ack.files`, takes `file_upload` and sends `files` ([AgentDO](../../../control-plane/durable-objects/agent/#sandbox-files)); the runner and guest sides are not built yet ([pending contract changes](../../README.md#pending-contract-changes)).
+> **AgentDO built** (2026-12-05): AgentDO sends `hello_ack.files`, takes `file_upload` and sends `files` ([AgentDO](../../../control-plane/durable-objects/agent/#sandbox-files)); the runner side is not built yet, the guest's is ([pending contract changes](../../README.md#pending-contract-changes)).
 
 A runner moves files between its agent's sandbox and AgentDO, which keeps them in R2 under `files/<agent>/<fil>`; the bytes reach the sandbox through the guest's [file transfer](../../host-guest/#file-transfer) hands ops. Limits: 25 MiB a file (`MAX_FILE_BYTES`), chunks of 1 MiB (`MAX_FILE_CHUNK_BYTES`, decoded), 10 files a message (`MAX_INBOX_FILES`). `FileRef = {id: fil_…, name, size, media_type?, sha256}`; `name` is a display name (a basename), `sha256` lowercase hex.
 
