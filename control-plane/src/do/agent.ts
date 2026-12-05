@@ -2267,7 +2267,11 @@ export class AgentDO extends DurableObject<Env> {
         outcome = await this.fileUpload(ws, msg);
       } catch (e) {
         console.error("AgentDO: file_upload failed", e);
-        this.files.drop(msg.call);
+        try {
+          this.files.drop(msg.call);
+        } catch {
+          // its storage is gone (reaped)
+        }
         outcome = { status: "error", error: errorBody(ErrorCodes.INTERNAL, "storing the chunk failed; upload again from offset 0", true) };
       }
       if (outcome) this.send(ws, { type: "file_uploaded", request: msg.request, outcome });
@@ -3722,7 +3726,8 @@ export class AgentDO extends DurableObject<Env> {
       this.refusedUploads.add(m.call);
       return { status: "error", error: errorBody(code, message) };
     };
-    if (!this.current(ws.deserializeAttachment() as Attachment)) return refuse(ErrorCodes.STALE_EPOCH, "not the current runner process or epoch");
+    // Not `refuse`: a stale process's chunk touches nothing of the current one's (which may use the same call).
+    if (!this.current(ws.deserializeAttachment() as Attachment)) return { status: "error", error: errorBody(ErrorCodes.STALE_EPOCH, "not the current runner process or epoch") };
     const flight = this.publishing.get(m.call);
     if (flight) return m.last ? flight : null;
     const dedup = `call:${m.call}`;

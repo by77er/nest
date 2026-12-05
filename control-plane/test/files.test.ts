@@ -276,8 +276,9 @@ describe("file_upload", () => {
     expect((await answer(big.request)).outcome.error).toMatchObject({ code: "too_large" });
 
     // A gap: refused once; the rest of that attempt gets no answer.
-    const bytes = enc.encode("0123456789".repeat(30));
+    const bytes = enc.encode("0123456789".repeat(40));
     const gap = await chunks(bytes, { call: `cal_${rand()}`, chunk: 100 });
+    expect(gap[2].last).toBe(false);
     r.ws.send(gap[0]);
     r.ws.send(gap[2]);
     expect((await answer(gap[2].request)).outcome.error).toMatchObject({ code: "invalid_message" });
@@ -551,7 +552,16 @@ describe("inbox files", () => {
     await callJson(w.token, `/v1/agents/${r.agent}/inbox`, { text: "fyi", files: [a.id] }, 201);
     const turn = await r.ws.next("run_turn");
     expect(turn.input).not.toHaveProperty("files");
-    expect(turn.input.text.endsWith("fyi\n[file] a.txt (3 B): not delivered (this agent's runner can't receive files yet)")).toBe(true);
+    const line = "[file] a.txt (3 B): not delivered (this agent's runner can't receive files yet)";
+    expect(turn.input.text.endsWith(`fyi\n${line}`)).toBe(true);
+    // Mid-turn, the same: the message and the cache's mirror have the line and no files.
+    await callJson(w.token, `/v1/agents/${r.agent}/inbox`, { text: "also", files: [a.id] }, 201);
+    const msg = (await r.ws.next("inbox")).message;
+    expect(msg.text).toBe(`also\n${line}`);
+    expect(msg).not.toHaveProperty("files");
+    const cache = await r.ws.next("cache_update", (m) => m.cache.inbox.length === 1);
+    expect(cache.cache.inbox[0].text).toBe(msg.text);
+    expect(cache.cache.inbox[0]).not.toHaveProperty("files");
   });
 });
 
