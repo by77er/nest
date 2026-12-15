@@ -1527,6 +1527,9 @@ mod tests {
                 claude::StreamOut::Other => "other",
             });
         }
+        // `/compact`'s own `result` (2.1.325: no model turn, zero usage, `stop_reason: null`) ends a compact turn.
+        let compact_result = out.lines().filter_map(|l| serde_json::from_str::<claude::StreamOut>(l).ok()).any(|m| matches!(m, claude::StreamOut::Result(r) if r.num_turns == 0));
+        assert!(compact_result, "stream-out.jsonl lacks /compact's result line");
         for k in ["init", "api_retry", "compact_boundary", "assistant", "user", "result", "rate_limit_event", "control_response", "other", "system_other"] {
             assert!(kinds.contains(&k), "stream-out.jsonl lacks a {k} line");
         }

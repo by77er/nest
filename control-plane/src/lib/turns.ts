@@ -60,6 +60,8 @@ export interface QueuedTurn {
   input: TurnInput & StoredFiles;
   /** For a recovery turn, the interrupted turn it continues. */
   recovers: string | null;
+  /** When it was queued. */
+  created_ms: number;
 }
 
 /** When a turn started, and its sandbox's epoch then (null: not recorded). */
@@ -149,12 +151,12 @@ export class TurnQueue {
 
   /** Q2: the oldest queued turn becomes active (synchronously, so it is claimed once). */
   claimNext(now = Date.now()): QueuedTurn | undefined {
-    const next = this.sql.exec<{ turn: string; input: string; recovers: string | null }>(
-      `SELECT turn, input, recovers FROM turns WHERE status = '${TURN.queued}' ORDER BY ord LIMIT 1`).toArray()[0];
+    const next = this.sql.exec<{ turn: string; input: string; recovers: string | null; created_ms: number }>(
+      `SELECT turn, input, recovers, created_ms FROM turns WHERE status = '${TURN.queued}' ORDER BY ord LIMIT 1`).toArray()[0];
     if (!next) return undefined;
     this.apply("claim", "turn = ?", next.turn);
     this.sql.exec("UPDATE turns SET started_ms = ? WHERE turn = ?", now, next.turn);
-    return { turn: next.turn, input: JSON.parse(next.input) as TurnInput & StoredFiles, recovers: next.recovers };
+    return { turn: next.turn, input: JSON.parse(next.input) as TurnInput & StoredFiles, recovers: next.recovers, created_ms: next.created_ms };
   }
 
   recordHandsEpoch(turn: string, epoch: number): void {

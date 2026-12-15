@@ -323,6 +323,8 @@ export type StartResult =
   | { kind: "none"; host: string | null; cmd: null };
 /** A restart on a changed launch (`restartWith`): what the start did, and the launch now stored. */
 export type RestartResult = StartResult & { launch: { model: string | null; effort: string | null; compaction: Compaction | null } };
+/** A compact turn not sent within this long of being queued is dropped (`pump`). */
+const COMPACT_STALE_MS = 5 * 60_000;
 /** A condemned brain's escalation runs this long after its kill was sent, and again every so often. */
 const EXIT_WAIT_MS = 60_000;
 /** A kill that couldn't be sent is sent again after this long. */
@@ -797,6 +799,8 @@ export class AgentDO extends DurableObject<Env> {
 
   /** Working, for the sandbox's idle refcount: a brain busy or in a turn (SessionStart says `ready` mid-turn). */
   private working(info: AgentInfo): boolean {
+    // A compaction uses no hands: it neither keeps the sandbox up nor ends in a turn-end checkpoint.
+    if (info.current_turn && this.queue.kindOf(info.current_turn) === "compact") return false;
     const state = agentState(info);
     return !WAKE_STATES.includes(state) && (WORKING_STATES.includes(state) || info.current_turn !== null);
   }
@@ -2910,8 +2914,11 @@ export class AgentDO extends DurableObject<Env> {
     if (!this.socket() || at.current_turn || at.intent?.reason === "restart") return;
     const next = this.queue.claimNext();
     if (!next) return;
-    if (next.input.kind === "compact" && !at.runner_compact) {
-      // A runner that can't compact (it said no `compact` in its hello) would read it as a prompt: it is dropped.
+    const compact = next.input.kind === "compact";
+    // Dropped, not sent: for a runner that can't compact (no `compact` in its hello), which would read it as a
+    // prompt; with a turn queued behind it, which it would only delay; or stale (its brain took long to come, so the
+    // prompt cache it was for has likely gone, and the next turn would wait for a cold compaction).
+    if (compact && (!at.runner_compact || this.queue.hasQueued() || Date.now() - next.created_ms > COMPACT_STALE_MS)) {
       this.queue.complete(next.turn);
       return this.pump();
     }
@@ -2922,7 +2929,7 @@ export class AgentDO extends DurableObject<Env> {
     const { turn, recovers } = next;
     const continued = recovers ? this.queue.startOf(recovers) : undefined;
     let epoch: number | null = null;
-    if (info.hands) {
+    if (info.hands && !compact) {
       try {
         epoch = (await this.sandboxStub(info.hands.sandbox).info()).epoch;
       } catch (e) {
@@ -2930,12 +2937,12 @@ export class AgentDO extends DurableObject<Env> {
       }
     }
     // A compact turn carries no prompt to put a note in: the next turn says it.
-    const due = !!info.hands && next.input.kind !== "compact" && moveNoteDue({ epoch, told: info.told_sandbox_epoch, continued, movedMs: info.hands_moved_ms });
+    const due = !!info.hands && !compact && moveNoteDue({ epoch, told: info.told_sandbox_epoch, continued, movedMs: info.hands_moved_ms });
     const note = due ? await this.movedNote(info) : null;
     await this.hook("pump:beforeSend");
     // Re-checked: a new runner process may have recovered this turn meanwhile (its work would run twice).
     if (this.load().current_turn !== turn) return;
-    if (epoch !== null && next.input.kind !== "compact") {
+    if (epoch !== null) {
       const e = epoch;
       // Only forward: a move notice sent during the awaits above told the brain of a newer epoch.
       this.update((i) => {

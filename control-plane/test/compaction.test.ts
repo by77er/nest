@@ -4,7 +4,7 @@
 // compact turn neither re-arms it nor reaches the client.
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import type { AgentDO } from "../src/do/agent";
+import { AgentDO } from "../src/do/agent";
 import { changedLaunch, COMPACTION, compactionProblem, launchProblem } from "../src/lib/spec";
 import { admin, adminJson, connectHost, eventually, nextCommands, runDue, sendEvents, uniqueCell, Ws } from "./helpers";
 
@@ -27,6 +27,9 @@ describe("a launch's compaction (pure)", () => {
     expect(compactionProblem({ idle: { after_s: 3_600 } })).toContain("idle.after_s");
     expect(compactionProblem({ idle: { min_tokens: 9_999 } })).toContain("idle.min_tokens");
     expect(launchProblem({ model: "sonnet", compaction: { window_tokens: 5 } })).toContain("window_tokens");
+    // Claude Code reads hook stdout shaped as a JSON object as hook output, not instructions.
+    expect(compactionProblem({ instructions: ' {"keep": "all"} ' })).toContain("JSON object");
+    expect(compactionProblem({ instructions: "Keep {these} braces." })).toBeNull();
   });
 
   it("a restart's change replaces it whole, null clears it, left out it stays", () => {
@@ -110,10 +113,25 @@ describe("idle compaction", () => {
     await fire(s.agent);
     const run = await ws.next("run_turn", (m) => m.turn !== turn);
     expect(run.input).toEqual({ kind: "compact", text: "" });
+    // It uses no hands: the sandbox isn't kept working for it.
+    expect(await runInDurableObject(agentStub(s.agent), (i: AgentDO) => (i as any).working((i as any).load()))).toBe(false);
     // Not shown to the client as a turn of its own, and never re-armed by its own end.
-    finish(ws, s, run.turn, "compact", 21_000);
-    await eventually("the compact turn to end", async () => (await turnKinds(s.agent)).every((k) => !k.endsWith(":active")));
-    expect(await compactAt(s.agent)).toBeNull();
+    const emitted: string[] = [];
+    const emit = (AgentDO.prototype as any).emit;
+    (AgentDO.prototype as any).emit = function (this: unknown, info: unknown, id: string, ev: { type: string; turn?: string }) {
+      emitted.push(`${ev.type}:${ev.turn ?? ""}`);
+      return emit.call(this, info, id, ev);
+    };
+    try {
+      finish(ws, s, run.turn, "compact", 21_000);
+      await eventually("the compact turn to end", async () => (await turnKinds(s.agent)).every((k) => !k.endsWith(":active")));
+      const after = await userTurn(s.agent, ws, "next");
+      finish(ws, s, after, "user", 22_000);
+      await eventually("the next turn's event", () => emitted.includes(`agent.turn_completed:${after}`));
+    } finally {
+      (AgentDO.prototype as any).emit = emit;
+    }
+    expect(emitted).not.toContain(`agent.turn_completed:${run.turn}`);
     ws.close();
   });
 
@@ -177,6 +195,29 @@ describe("idle compaction", () => {
     expect(await turnKinds(s.agent)).toEqual(["user:done", "compact:done", "user:active"]);
     expect(next).toMatch(/^trn_/);
     ws.close();
+  });
+
+  it("a compact turn still queued when its brain connects is dropped if stale or if a turn waits behind it", async () => {
+    // Stale: its brain took longer than COMPACT_STALE_MS to come, so the cache it was for is likely gone.
+    const s = await setup({ idle: IDLE });
+    await runInDurableObject(agentStub(s.agent), async (i: AgentDO, st) => {
+      await i.enqueueTurn({ kind: "compact", text: "" }, undefined, false, false);
+      st.storage.sql.exec("UPDATE turns SET created_ms = ?", Date.now() - 6 * 60_000);
+    });
+    const ws = await runner(s);
+    await eventually("the stale compact turn to be dropped", async () => (await turnKinds(s.agent)).join() === "compact:done");
+    expect(await ws.none("run_turn", 150)).toBe(true);
+    ws.close();
+
+    // A turn queued behind it: the compaction would only delay it.
+    const t = await setup({ idle: IDLE });
+    await runInDurableObject(agentStub(t.agent), (i: AgentDO) => i.enqueueTurn({ kind: "compact", text: "" }, undefined, false, false));
+    await adminJson(`/v1/agents/${t.agent}/turns`, { body: { text: "the real work" } }, 201);
+    const w2 = await runner(t);
+    const sent = await w2.next("run_turn");
+    expect(sent.input.kind).toBe("user");
+    expect(await turnKinds(t.agent)).toEqual(["compact:done", "user:active"]);
+    w2.close();
   });
 
 });

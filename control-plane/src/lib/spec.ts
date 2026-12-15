@@ -653,6 +653,9 @@ export function compactionProblem(c: Compaction | undefined): string | null {
   if (c.instructions !== undefined && c.instructions.length > COMPACTION.instructions_max) {
     return `launch.compaction.instructions is at most ${COMPACTION.instructions_max} characters`;
   }
+  // Claude Code reads hook stdout that starts with `{` and ends with `}` as JSON output, not as instructions.
+  const t = c.instructions?.trim() ?? "";
+  if (t.startsWith("{") && t.endsWith("}")) return "launch.compaction.instructions can't be a JSON object (Claude Code would read it as hook output)";
   return range(c.window_tokens, COMPACTION.window_tokens, "window_tokens")
     ?? range(c.idle?.after_s, COMPACTION.after_s, "idle.after_s")
     ?? range(c.idle?.min_tokens, COMPACTION.min_tokens, "idle.min_tokens");

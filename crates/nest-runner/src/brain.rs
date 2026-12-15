@@ -91,6 +91,10 @@ enum InterruptStage {
     Signalled(Option<Instant>),
 }
 
+/// A compact turn still running this long after `/compact` was written is interrupted (as an operator's
+/// interrupt would be): nothing else bounds it, and while it runs AgentDO sends no other turn.
+pub const COMPACT_LIMIT: Duration = Duration::from_secs(600);
+
 /// The deadline `grace` after `now`, or none for a grace too long to represent (it never comes):
 /// `Instant + Duration` panics on overflow, which would kill the actor.
 fn after(now: Instant, grace: Duration) -> Option<Instant> {
@@ -128,6 +132,8 @@ pub struct Brain {
     interrupt_supported: bool,
     /// This process was started with slash commands on: it runs one compact turn, then exits.
     commands: bool,
+    /// The compact turn running is interrupted at this time ([`COMPACT_LIMIT`]).
+    compact_by: Option<Instant>,
 }
 
 /// Whether `input` runs in a process with slash commands on.
@@ -139,7 +145,7 @@ impl Brain {
     /// A brain just spawned: the idle clock runs from the start, so a brain that never gets a
     /// turn still exits and its host can retire.
     pub fn new(timers: Timers, now: Instant) -> Self {
-        Brain { timers, turn: None, idle_at: after(now, timers.idle_grace), exit_at: None, ending: Ending::Running, interrupt_supported: false, commands: false }
+        Brain { timers, turn: None, idle_at: after(now, timers.idle_grace), exit_at: None, ending: Ending::Running, interrupt_supported: false, commands: false, compact_by: None }
     }
 
     /// The turn running now.
@@ -148,16 +154,17 @@ impl Brain {
     }
 
     /// Whether the inbox mirror may hand messages to the model now: a turn runs and is not being
-    /// interrupted or ended.
+    /// interrupted or ended, in a process with slash commands off (nothing but `/compact` ever reaches
+    /// one with them on; a message waits for the next turn).
     pub fn takes_inbox(&self) -> bool {
-        matches!(self.ending, Ending::Running) && self.turn.as_ref().is_some_and(|t| t.interrupt.is_none())
+        !self.commands && matches!(self.ending, Ending::Running) && self.turn.as_ref().is_some_and(|t| t.interrupt.is_none())
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
         let interrupt = self.turn.as_ref().and_then(|t| t.interrupt).and_then(|s| match s {
             InterruptStage::Requested(at) | InterruptStage::Signalled(at) => at,
         });
-        [interrupt, self.idle_at, self.exit_at].into_iter().flatten().min()
+        [interrupt, self.idle_at, self.exit_at, self.compact_by].into_iter().flatten().min()
     }
 
     pub fn step(&mut self, input: Input, now: Instant) -> Vec<Effect> {
@@ -228,6 +235,9 @@ impl Brain {
         self.turn = Some(Turn { id: turn.clone(), stop_blocked: false, interrupt: None, context_tokens: None });
         self.idle_at = None;
         let text = if self.commands { "/compact".to_string() } else { input.text };
+        if self.commands {
+            self.compact_by = after(now, COMPACT_LIMIT);
+        }
         // Reported as `user` this release: the previous Worker's AgentDO reads `input_kind` as a closed enum,
         // so after a rollback `compact` would stall the channel. The next release reports `compact`.
         let input_kind = if input.kind == TurnInputKind::Compact { TurnInputKind::User } else { input.kind };
@@ -261,6 +271,7 @@ impl Brain {
             return vec![];
         }
         let (turn, context_tokens) = self.turn.take().map(|t| (Some(t.id), t.context_tokens)).unwrap_or_default();
+        self.compact_by = None;
         self.idle_at = after(now, self.timers.idle_grace);
         // Ending (stopped, or killed with its final result still being read) while this turn ran:
         // stdin is closed, and now nothing runs.
@@ -297,6 +308,12 @@ impl Brain {
         if self.exit_at.is_some_and(|at| at <= now) {
             self.exit_at = None;
             return vec![Effect::AbortStdin, Effect::CancelHands, Effect::KillGroup];
+        }
+        if self.compact_by.is_some_and(|at| at <= now) {
+            self.compact_by = None;
+            if self.turn.as_ref().is_some_and(|t| t.interrupt.is_none()) {
+                return self.interrupt(None, now);
+            }
         }
         let grace = self.timers.interrupt_grace;
         if let Some(t) = &mut self.turn {
@@ -742,6 +759,26 @@ mod tests {
             e => panic!("{e:?}"),
         }
         assert_eq!(shape(&b.step(Input::Exited { killed: None }, now)), ["exit idle"]);
+    }
+
+    /// A compact turn that runs past its limit is interrupted, and the inbox mirror never hands a
+    /// message to its process.
+    #[test]
+    fn a_compact_turn_past_its_limit_is_interrupted_and_takes_no_inbox() {
+        let (mut b, now) = brain();
+        b.step(compact("c1"), now);
+        b.step(Input::Exited { killed: None }, now);
+        b.step(Input::Respawned { ok: true }, now);
+        assert!(!b.takes_inbox(), "no message reaches a process with slash commands on");
+        assert_eq!(b.next_deadline(), Some(now + COMPACT_LIMIT));
+        assert_eq!(b.step(Input::Tick, now + COMPACT_LIMIT - Duration::from_millis(1)), []);
+        assert_eq!(b.step(Input::Tick, now + COMPACT_LIMIT), [Effect::Sigint, Effect::CancelHands]);
+        // Its result ends it as any interrupted turn's does, and the process closes.
+        assert_eq!(shape(&b.step(result(false), now + COMPACT_LIMIT)), ["turn_completed c1", "idle c1", "CloseStdin"]);
+        // A turn in an ordinary process takes the inbox.
+        let (mut o, now) = brain();
+        o.step(run("t1"), now);
+        assert!(o.takes_inbox());
     }
 
     /// A turn that arrives while the compact turn's process closes runs in one with commands off.

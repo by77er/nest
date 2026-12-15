@@ -316,7 +316,7 @@ def compact(text):
     transcript({"type": "system", "subtype": "compact_boundary"})
     hook({"hook_event_name": "PostCompact", "trigger": "manual", "compact_summary": "summary"})
     emit({"type": "result", "subtype": "success", "is_error": False, "num_turns": 0, "duration_ms": 3, "total_cost_usd": 0.0,
-          "usage": {"input_tokens": 0, "output_tokens": 0}, "result": ""})
+          "usage": {"input_tokens": 0, "output_tokens": 0}, "stop_reason": None, "result": ""})
 
 def turn(text):
     if text.startswith("/compact"):

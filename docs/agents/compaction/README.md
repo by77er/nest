@@ -7,7 +7,7 @@ launch:
   compaction:
     auto: true               # Claude Code's auto-compaction (autoCompactEnabled); absent: its default (on)
     window_tokens: 200000    # the context size auto-compaction plans for (autoCompactWindow), 100k to 1M
-    instructions: "Keep the task list, every open question and the files touched."   # at most 4,000 characters
+    instructions: "Keep the task list, every open question and the files touched."   # at most 4,000 characters, not a JSON object
     idle: {after_s: 3300, min_tokens: 50000}   # compact an idle session; both optional (these are the defaults)
 ```
 
@@ -19,17 +19,20 @@ The runner passes `auto` and `window_tokens` as inline `--settings {"autoCompact
 
 ## Instructions
 
-Claude Code takes a successful `PreCompact` hook's stdout as instructions for the summary ([hooks](https://code.claude.com/docs/en/hooks), at most 10,000 characters). nest's managed `PreCompact` hook is synchronous: the runner answers it with the launch's `instructions`, which `nest hook` prints as they are ([runner-hooks](../../interfaces/host-internal/runner-hooks/)). They apply to every compaction: auto, idle and Claude Code's reactive one.
+Claude Code takes a successful `PreCompact` hook's stdout as instructions for the summary ([hooks](https://code.claude.com/docs/en/hooks), at most 10,000 characters). nest's managed `PreCompact` hook is synchronous: the runner answers it with the launch's `instructions`, which `nest hook` prints as they are ([runner-hooks](../../interfaces/host-internal/runner-hooks/)). They apply to every compaction: auto, idle and Claude Code's reactive one. Text shaped as a JSON object (`{…}`) is refused: Claude Code would read it as the hook's JSON output.
 
 ## Idle compaction
 
-Claude Code never compacts an idle headless session on its own (its idle compaction needs an interactive session), and an idle brain exits after 120 s. A long session that resumes after its prompt cache expired pays to write the whole context to the cache again. With `idle`, nest compacts it while the cache is still warm (the hour a subscription's cache lasts), so the next turn starts from a small, cached summary.
+Claude Code doesn't compact an idle headless session on its own (observed on 2.1.325: its `idleCompaction` timer is armed only in interactive sessions, never under `-p`; its docs don't say), and an idle brain exits after 120 s. A long session that resumes after its prompt cache expired pays to write the whole context to the cache again. With `idle`, nest compacts it while the cache is still warm, so the next turn starts from a small, cached summary.
+
+**The cache's hour** applies only within a subscription's included usage; on usage credits it is 5 minutes ([prompt caching](https://code.claude.com/docs/en/prompt-caching#which-ttl-each-request-gets)), and then an idle compaction at the default 55 minutes always starts cold. Within the hour, the default leaves 5 minutes for the wake, the brain's start and `/compact`'s request.
 
 - **Armed at a turn's end:** the runner reports the context the turn ended with (`turn_completed.context_tokens`: the last main-loop request's input, cache and output tokens, or a compaction's `post_tokens`). If it is at least `min_tokens`, AgentDO arms its `compact` deadline `after_s` later; otherwise, and at the end of a compact turn, it clears it.
 - **At its time:** if the agent hasn't ended, no turn runs and none is queued, and its runner's last hello said `compact`, AgentDO queues a `compact` turn (`run_turn{input: {kind: "compact", text: ""}}`), which wakes the brain if it exited. A turn that arrived meanwhile ends and re-arms it.
-- **The runner** runs a compact turn in a Claude Code process of its own: `--resume` without `--disable-slash-commands`, `/compact` its only input, stdin closed when the turn ends. A turn queued behind it starts a new process, with slash commands disabled again. So no text from anyone else ever reaches a process in which slash commands work ([runner](../runner/#lifecycle)).
+- **Never in the way:** when its turn comes to be sent, a compact turn is dropped instead if another turn is queued behind it, or if it was queued more than 5 minutes ago (its brain was slow to come, so the cache it was for has likely gone; `COMPACT_STALE_MS`). A compaction uses no hands: the agent doesn't count as working for its sandbox meanwhile.
+- **The runner** runs a compact turn in a Claude Code process of its own: `--resume` without `--disable-slash-commands`, `/compact` its only input, stdin closed when the turn ends. The inbox mirror hands it no messages (they wait for the next turn), and a turn queued behind it starts a new process, with slash commands disabled again. So no text from anyone else ever reaches a process in which slash commands work ([runner](../runner/#lifecycle)). One still running 10 minutes after `/compact` was written is interrupted (`COMPACT_LIMIT`).
 - **Unseen by clients:** a compact turn sends no `agent.turn_completed`. The trace shows it like any turn, with an empty prompt; its `turn_started.input_kind` is `user` in this release (the previous Worker can't read `compact` there) and `compact` from the next.
-- **Cut short** (a new runner process, a kill): it isn't redone. The session is as it was, and the next idle period compacts it.
+- **Cut short or dropped** (a new runner process, a kill, the checks above): it isn't redone. The session is as it was, and the next turn's end arms idle compaction again.
 
 **Why a process of its own:** `/compact` runs only with slash commands enabled (observed on 2.1.325: with `--disable-slash-commands` it answers `/compact isn't available in this environment.`). With them enabled, a user message starting with `/` runs a command or a skill, so a turn's text could. Turning them on only for a process whose only input is nest's own `/compact` keeps that out of reach. The compacted session's prompt cache is shared across the two kinds of process (checked: the compaction read the cache another process wrote).
 
