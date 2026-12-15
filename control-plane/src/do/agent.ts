@@ -2132,12 +2132,18 @@ export class AgentDO extends DurableObject<Env> {
   private async resolveHands(request: string): Promise<AgentToRunner> {
     const info = this.load();
     if (!info.hands) return handsResolved(request, { status: "error", error: errorBody(ErrorCodes.NOT_BOUND, "agent has no hands") });
+    // A brain whose only work is compacting uses no hands, and the runner resolves at its start: resolving would wake
+    // a suspended sandbox (`SandboxDO.resolve` does, placed or not). Not ready yet: a later turn's call resolves again.
+    if (this.onlyCompaction(info)) {
+      return handsResolved(request, {
+        status: "error", error: errorBody(ErrorCodes.SANDBOX_NOT_READY, "the agent is only compacting: its sandbox isn't woken for that", true), retry_after_ms: HANDS_RETRY_MS,
+      });
+    }
     const stub = this.sandboxStub(info.hands.sandbox);
     try {
-      // A suspended, unplaced sandbox is placed on demand: no brain start will place it. Not for a brain whose only
-      // work is compacting (the runner resolves at its start, before any hands call): a later turn's call resolves again.
+      // A suspended, unplaced sandbox is placed on demand: no brain start will place it.
       const cur = await stub.info();
-      if (!cur.host && cur.placing === null && cur.state === "suspended" && !this.onlyCompaction(this.load())) await stub.wake();
+      if (!cur.host && cur.placing === null && cur.state === "suspended") await stub.wake();
     } catch (e) {
       console.warn(`agent ${info.agent}: waking ${info.hands.sandbox} for hands failed`, e);
     }

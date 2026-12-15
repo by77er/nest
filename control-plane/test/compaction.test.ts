@@ -469,12 +469,18 @@ describe("a compaction never holds the agent up", () => {
     await host.ws.next("ack", (m) => m.up_to >= seq);
     await eventually("the brain to be released", async () => ((await agentStub(agent).info()) as any).brain === null);
 
+    // Every call that can wake the sandbox is recorded: `wake`, and `resolve` (which wakes a suspended sandbox, placed or not).
     const woken: string[] = [];
     const wake = (SandboxDO.prototype as any).wake;
+    const resolve = (SandboxDO.prototype as any).resolve;
     const info = (SandboxDO.prototype as any).info;
     (SandboxDO.prototype as any).wake = function (this: unknown, ...a: unknown[]) {
       woken.push("wake");
       return wake.apply(this, a);
+    };
+    (SandboxDO.prototype as any).resolve = function (this: unknown, ...a: unknown[]) {
+      woken.push("resolve");
+      return resolve.apply(this, a);
     };
     // As if suspended and unplaced, so a resolve would place it.
     (SandboxDO.prototype as any).info = async function (this: unknown, ...a: unknown[]) {
@@ -484,6 +490,7 @@ describe("a compaction never holds the agent up", () => {
       await f({ host, agent, woken });
     } finally {
       (SandboxDO.prototype as any).wake = wake;
+      (SandboxDO.prototype as any).resolve = resolve;
       (SandboxDO.prototype as any).info = info;
     }
   }
@@ -492,7 +499,9 @@ describe("a compaction never holds the agent up", () => {
     await handsAgent(async ({ host, agent, woken }) => {
       await queueCompact(agent);
       await nextCommands(host.ws, isStartOf(agent));
-      await runInDurableObject(agentStub(agent), (i: AgentDO) => (i as any).resolveHands("req_compact"));
+      // Its runner's resolve at start: not ready, retryable, and the sandbox is never asked.
+      const r = await runInDurableObject(agentStub(agent), (i: AgentDO) => (i as any).resolveHands("req_compact"));
+      expect(r.outcome).toMatchObject({ status: "error", error: { code: "sandbox_not_ready", retryable: true } });
       expect(woken).toEqual([]);
       await adminJson(`/v1/agents/${agent}/turns`, { body: { text: "real work" } }, 201);
       await eventually("the sandbox to be woken for it", () => woken.length > 0);
