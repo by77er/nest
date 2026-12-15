@@ -111,6 +111,17 @@ async function fire(agent: string) {
   });
   await runDue(agentStub(agent));
 }
+/** Make `compact_wait` due now and run it. */
+async function fireWait(agent: string) {
+  await runInDurableObject(agentStub(agent), (_i: AgentDO, st) => {
+    st.storage.sql.exec("UPDATE deadlines SET at = 0 WHERE key = 'compact_wait'");
+  });
+  await runDue(agentStub(agent));
+}
+const waitAt = (agent: string) => runInDurableObject(agentStub(agent), (_i: AgentDO, st) =>
+  st.storage.sql.exec<{ at: number }>("SELECT at FROM deadlines WHERE key = 'compact_wait'").toArray()[0]?.at ?? null);
+const waiters = (cell: string) => runInDurableObject(env.FLEET.get(env.FLEET.idFromName(cell)), (_i, st) =>
+  st.storage.sql.exec<{ agent: string }>("SELECT agent FROM brain_waiters").toArray().map((r) => r.agent));
 const turnKinds = (agent: string) => runInDurableObject(agentStub(agent), (_i: AgentDO, st) =>
   st.storage.sql.exec<{ input: string; status: string }>("SELECT input, status FROM turns ORDER BY ord").toArray()
     .map((r) => `${(JSON.parse(r.input) as { kind: string }).kind}:${r.status}`));
@@ -299,6 +310,25 @@ describe("a compaction never holds the agent up", () => {
     expect((await admin(`/v1/agents/${s.agent}/start`, { method: "POST", body: { restart: true, when: "idle", launch: {} } })).status).toBe(200);
   });
 
+  it("a compaction cut short is not redone when its give-up comes due", async () => {
+    const s = await setup({ idle: IDLE });
+    const ws = await runner(s);
+    finish(ws, s, await userTurn(s.agent, ws, "read the repo"), "user", 48_000);
+    await eventually("compact to be armed", () => compactAt(s.agent));
+    await fire(s.agent);
+    await ws.next("run_turn", (m) => m.input.kind === "compact");
+    expect(await waitAt(s.agent)).not.toBeNull();
+    ws.close();
+    const seq = sendEvents(s.host.ws, [{ ts_ms: Date.now(), type: "agent_exited", agent: s.agent, reason: "crashed", epoch: s.start.epoch }]);
+    await s.host.ws.next("ack", (m) => m.up_to >= seq);
+    await eventually("the compact turn to end", async () => (await turnKinds(s.agent)).at(-1) === "compact:done");
+    await fireWait(s.agent);
+    expect((await turnKinds(s.agent)).filter((k) => k.startsWith("compact"))).toEqual(["compact:done"]);
+    expect(((await agentStub(s.agent).info()) as any).intent).toBeNull();
+    expect(await compactAt(s.agent)).toBeNull();
+    expect(await waitAt(s.agent)).toBeNull();
+  });
+
   it("a message sent during a compaction comes back as a turn when the brain dies, and a brain starts for it", async () => {
     const s = await setup({ idle: IDLE });
     const ws = await runner(s);
@@ -350,27 +380,30 @@ describe("a compaction never holds the agent up", () => {
     expect(await turnKinds(agent)).toEqual(["compact:queued"]);
     const info = (await agentStub(agent).info()) as any;
     expect(info.intent?.reason).toBe("wake");
-    const at = await compactAt(agent);
+    const at = await waitAt(agent);
     expect(at).toBeGreaterThan(Date.now() + 4 * 60_000);
+    // It waits for a brain host, as FleetDO knows.
+    await eventually("FleetDO to know it waits", async () => (await waiters(cell)).includes(agent));
 
     // Due early: not stale yet, it looks again.
-    await fire(agent);
+    await fireWait(agent);
     expect(await turnKinds(agent)).toEqual(["compact:queued"]);
-    expect(await compactAt(agent)).not.toBeNull();
+    expect(await waitAt(agent)).not.toBeNull();
 
-    // Stale: dropped, and the start that was only for it goes too.
+    // Stale: dropped, and the start that was only for it goes too, with FleetDO's wait.
     await runInDurableObject(agentStub(agent), (_i: AgentDO, st) => st.storage.sql.exec("UPDATE turns SET created_ms = created_ms - 600000"));
-    await fire(agent);
+    await fireWait(agent);
     expect(await turnKinds(agent)).toEqual(["compact:dropped"]);
     expect(((await agentStub(agent).info()) as any).intent).toBeNull();
     expect(await runInDurableObject(agentStub(agent), (_i: AgentDO, st) =>
-      st.storage.sql.exec("SELECT 1 FROM deadlines WHERE key IN ('intent', 'compact')").toArray().length)).toBe(0);
+      st.storage.sql.exec("SELECT 1 FROM deadlines WHERE key IN ('intent', 'compact', 'compact_wait')").toArray().length)).toBe(0);
+    expect(await waiters(cell)).not.toContain(agent);
 
     // An operator's start (not a wake) stands though its compaction goes.
     await plant((info) => Object.assign(info, { intent: { reason: "operator" } }));
     await queueCompact(agent);
     await runInDurableObject(agentStub(agent), (_i: AgentDO, st) => st.storage.sql.exec("UPDATE turns SET created_ms = created_ms - 600000 WHERE status = 'queued'"));
-    await runInDurableObject(agentStub(agent), (_i: AgentDO, st) => st.storage.sql.exec("INSERT OR REPLACE INTO deadlines (key, at) VALUES ('compact', 0)"));
+    await runInDurableObject(agentStub(agent), (_i: AgentDO, st) => st.storage.sql.exec("INSERT OR REPLACE INTO deadlines (key, at) VALUES ('compact_wait', 0)"));
     await runDue(agentStub(agent));
     expect(await turnKinds(agent)).toEqual(["compact:dropped", "compact:dropped"]);
     expect(((await agentStub(agent).info()) as any).intent?.reason).toBe("operator");

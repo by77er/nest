@@ -235,7 +235,7 @@ interface PreviousReleaseFields {
 }
 
 /** AgentDO's alarm keys (each needs a handler in `alarm()`). */
-type AgentDeadline = PhaseDeadline | "flush" | "activity" | "wake" | "wake_after_exit" | "intent" | "prune" | "end" | "reap" | "registry" | "client_events" | "seg_trash" | "rules" | "timer_notices" | "files" | "compact";
+type AgentDeadline = PhaseDeadline | "flush" | "activity" | "wake" | "wake_after_exit" | "intent" | "prune" | "end" | "reap" | "registry" | "client_events" | "seg_trash" | "rules" | "timer_notices" | "files" | "compact" | "compact_wait";
 /**
  * A `sync` ask's window, `ask:<ask id>`: armed only by the previous release's `ask` tool, which left the
  * platform. One it armed still ends its waiting call here (`askWindowLapsed`); dropped next release.
@@ -3002,13 +3002,26 @@ export class AgentDO extends DurableObject<Env> {
     return this.deadlines.set("compact", Date.now() + (idle.after_s ?? COMPACTION.after_s.default) * 1000);
   }
 
-  /**
-   * `compact` is due: an agent still idle since the turn that armed it is compacted, as a turn of its own.
-   * The same deadline, re-armed when the compaction is queued, gives it up if it is still waiting for a brain
-   * `COMPACT_STALE_MS` later (no brain host had room, or none came up), with its `wake` start when nothing else
-   * waits: so a compaction never keeps a brain host wanted for long, and `pump` would drop it by then anyway.
-   */
+  /** `compact` is due: an agent still idle since the turn that armed it is compacted, as a turn of its own. */
   private async idleCompact(): Promise<void> {
+    if (!this.exists()) return;
+    const info = this.load();
+    // Only for a runner that can (its last hello said `compact`); `pump` checks again at send.
+    // Not after an operator's stop either: nothing would run it, and it would hold up a `when: "idle"` restart.
+    // Nor for an errored agent: its start would fail again, and tell its client of work it never asked for.
+    if (info.ended || quietSinceStop(info) || agentState(info) === "errored" || !info.launch?.compaction?.idle || !info.runner_compact || info.current_turn || this.queue.hasQueued()) return;
+    // Its give-up, armed before the turn is queued: lost in between, it finds nothing to give up.
+    await this.deadlines.set("compact_wait", Date.now() + COMPACT_STALE_MS + 1000);
+    await this.enqueueTurn({ kind: "compact", text: "" }, undefined, false, false);
+  }
+
+  /**
+   * `compact_wait` is due: a compaction still waiting for a brain `COMPACT_STALE_MS` after it was queued (no brain
+   * host had room, or none came up) is given up, with its `wake` start when nothing else waits, so it never keeps
+   * a brain host wanted for long (`pump` would drop it by then anyway). It only ever drops: a compaction is queued
+   * by `compact` alone, which a turn's end arms.
+   */
+  private async compactWait(): Promise<void> {
     if (!this.exists()) return;
     let info = this.load();
     if (!info.current_turn && this.queue.queuedKinds().includes("compact")) {
@@ -3022,20 +3035,12 @@ export class AgentDO extends DurableObject<Env> {
         Object.assign(i, NO_INTENT);
       });
       // Early (an alarm may fire early): it looks again.
-      if (dropped === 0) await this.deadlines.set("compact", Date.now() + COMPACT_RECHECK_MS);
+      if (dropped === 0) await this.deadlines.set("compact_wait", Date.now() + COMPACT_RECHECK_MS);
       else if (waited) {
         await this.deadlines.clear("intent");
         await this.brainWaitEnded(info);
       }
-      return;
     }
-    // Only for a runner that can (its last hello said `compact`); `pump` checks again at send.
-    // Not after an operator's stop either: nothing would run it, and it would hold up a `when: "idle"` restart.
-    // Nor for an errored agent: its start would fail again, and tell its client of work it never asked for.
-    if (info.ended || quietSinceStop(info) || agentState(info) === "errored" || !info.launch?.compaction?.idle || !info.runner_compact || info.current_turn || this.queue.hasQueued()) return;
-    // Armed before the turn is queued: lost in between, it fires on an idle agent and compacts it then.
-    await this.deadlines.set("compact", Date.now() + COMPACT_STALE_MS + 1000);
-    await this.enqueueTurn({ kind: "compact", text: "" }, undefined, false, false);
   }
 
   // --- timers (docs/agents/capabilities/timers/) -------------------------------------------------
@@ -4315,6 +4320,7 @@ export class AgentDO extends DurableObject<Env> {
       },
       files: () => this.sweepFiles(),
       compact: () => this.idleCompact(),
+      compact_wait: () => this.compactWait(),
     };
     // An end's deadlines a rolled-back release dropped (it has no handler for them) come back here: the
     // hourly `prune` keeps the alarm running.
