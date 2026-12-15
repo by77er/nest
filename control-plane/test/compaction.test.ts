@@ -5,7 +5,8 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { AgentDO } from "../src/do/agent";
-import { changedLaunch, COMPACTION, compactionProblem, launchProblem } from "../src/lib/spec";
+import { SandboxDO } from "../src/do/sandbox";
+import { changedLaunch, COMPACTION, compactionProblem, launchProblem, TemplateInput } from "../src/lib/spec";
 import { admin, adminJson, connectHost, eventually, nextCommands, runDue, sendEvents, uniqueCell, Ws } from "./helpers";
 
 const SESSION = "ses_2b8e4c1a-7d3f-4e9a-8c10-5a6b7c8d9e0f";
@@ -13,6 +14,21 @@ const agentStub = (id: string) => env.AGENT.get(env.AGENT.idFromName(id));
 const isStartOf = (agent: string) => (c: any) => c.type === "agent_start" && c.agent === agent;
 const isKillOf = (agent: string) => (c: any) => c.type === "agent_stop" && c.agent === agent && c.mode === "kill";
 const IDLE = { after_s: 600, min_tokens: 20_000 };
+const queueCompact = (agent: string) => runInDurableObject(agentStub(agent), (i: AgentDO) => i.enqueueTurn({ kind: "compact", text: "" }, undefined, false, false));
+/** Record the client events AgentDO emits while `f` runs. */
+async function emitted<T>(f: (seen: string[]) => Promise<T>): Promise<T> {
+  const seen: string[] = [];
+  const emit = (AgentDO.prototype as any).emit;
+  (AgentDO.prototype as any).emit = function (this: unknown, info: unknown, id: string, ev: { type: string; turn?: string }) {
+    seen.push(`${ev.type}:${ev.turn ?? ""}`);
+    return emit.call(this, info, id, ev);
+  };
+  try {
+    return await f(seen);
+  } finally {
+    (AgentDO.prototype as any).emit = emit;
+  }
+}
 
 describe("a launch's compaction (pure)", () => {
   it("is checked against its bounds; nothing set is no problem", () => {
@@ -30,6 +46,12 @@ describe("a launch's compaction (pure)", () => {
     // Claude Code reads hook stdout shaped as a JSON object as hook output, not instructions.
     expect(compactionProblem({ instructions: ' {"keep": "all"} ' })).toContain("JSON object");
     expect(compactionProblem({ instructions: "Keep {these} braces." })).toBeNull();
+    // A template as written: a misspelt field is refused, not dropped (which would turn idle compaction on).
+    const tpl = (compaction: object) => TemplateInput.safeParse({
+      capabilities: [], launch: { builtin_tools: [], system_prompt: { mode: "append", text: "" }, compaction }, hands: "forbidden", credential: "claude_oauth_token",
+    }).success;
+    expect(tpl({ idle: { after_s: 600 } })).toBe(true);
+    expect(tpl({ idle: { afters: 600 } })).toBe(false);
   });
 
   it("a restart's change replaces it whole, null clears it, left out it stays", () => {
@@ -210,25 +232,6 @@ describe("idle compaction", () => {
     expect(await turnKinds(s.agent)).toEqual(["user:queued"]);
   });
 
-  it("an agent whose only work is compacting has no work for a brain once its compact turn is gone, and wakes no sandbox", async () => {
-    const s = await setup({ idle: IDLE });
-    await runInDurableObject(agentStub(s.agent), async (i: AgentDO) => {
-      const only = () => (i as any).onlyCompaction((i as any).load());
-      expect(only()).toBe(false);
-      await i.enqueueTurn({ kind: "compact", text: "" }, undefined, false, false);
-      expect(only()).toBe(true);
-      await i.enqueueTurn({ kind: "user", text: "real work" }, undefined, false, false);
-      expect(only()).toBe(false);
-    });
-    // A compact turn its brain left running (it died meanwhile) is no work: it isn't redone.
-    const t = await setup({ idle: IDLE });
-    const ws = await runner(t);
-    await runInDurableObject(agentStub(t.agent), (i: AgentDO) => i.enqueueTurn({ kind: "compact", text: "" }, undefined, false, false));
-    await ws.next("run_turn");
-    expect(await runInDurableObject(agentStub(t.agent), (i: AgentDO) => [(i as any).hasWork((i as any).load()), (i as any).onlyCompaction((i as any).load())])).toEqual([false, true]);
-    ws.close();
-  });
-
   it("a runner without compact (a previous release's) is sent none: not queued when due, dropped if one was queued", async () => {
     const s = await setup({ idle: IDLE });
     const ws = await runner(s, false);
@@ -268,6 +271,90 @@ describe("idle compaction", () => {
     w2.close();
   });
 
+});
+
+describe("a compaction never holds the agent up", () => {
+  it("a brain that dies mid-compaction ends the compact turn with it, and nothing restarts for it", async () => {
+    const s = await setup({ idle: IDLE });
+    const ws = await runner(s);
+    await queueCompact(s.agent);
+    const run = await ws.next("run_turn");
+    // Its error event (the runner's) reaches no client either.
+    await emitted(async (seen) => {
+      ws.send({ type: "events", seq: 1, events: [{ agent: s.agent, epoch: s.start.epoch, seq: 1, ts_ms: Date.now(), turn: run.turn, type: "error", error: { code: "internal", message: "x", retryable: true } }] });
+      await ws.next("ack", (m) => m.up_to >= 1);
+      expect(seen.filter((e) => e.startsWith("agent.error"))).toEqual([]);
+    });
+    ws.close();
+    const seq = sendEvents(s.host.ws, [{ ts_ms: Date.now(), type: "agent_exited", agent: s.agent, reason: "crashed", epoch: s.start.epoch }]);
+    await s.host.ws.next("ack", (m) => m.up_to >= seq);
+    await eventually("the compact turn to end", async () => (await turnKinds(s.agent)).join() === "compact:done");
+    expect(((await agentStub(s.agent).info()) as any).current_turn).toBeNull();
+    expect(await s.host.ws.none("commands", 300, (m) => (m.commands as any[]).some(isStartOf(s.agent)))).toBe(true);
+    // An idle restart isn't held up by it.
+    expect((await admin(`/v1/agents/${s.agent}/start`, { method: "POST", body: { restart: true, when: "idle", launch: {} } })).status).toBe(200);
+  });
+
+  it("an operator's stop and an idle restart drop a queued compaction; a running one doesn't make the agent busy", async () => {
+    const s = await setup({ idle: IDLE });
+    await queueCompact(s.agent); // its brain hasn't connected: queued
+    expect((await admin(`/v1/agents/${s.agent}/stop`, { method: "POST", body: {} })).status).toBe(200);
+    expect(await turnKinds(s.agent)).toEqual(["compact:dropped"]);
+
+    const t = await setup({ idle: IDLE });
+    await queueCompact(t.agent);
+    expect((await admin(`/v1/agents/${t.agent}/start`, { method: "POST", body: { restart: true, when: "idle", launch: {} } })).status).toBe(200);
+    expect(await turnKinds(t.agent)).toEqual(["compact:dropped"]);
+
+    const u = await setup({ idle: IDLE });
+    const ws = await runner(u);
+    await queueCompact(u.agent);
+    await ws.next("run_turn");
+    expect((await admin(`/v1/agents/${u.agent}/start`, { method: "POST", body: { restart: true, when: "idle", launch: {} } })).status).toBe(200);
+    ws.close();
+  });
+
+  it("a brain started only to compact wakes no sandbox, nor does its hands resolve; a real turn then does", async () => {
+    const cell = uniqueCell();
+    await adminJson("/v1/admin/secrets/claude_oauth_token", { method: "PUT", body: { value: "sk-ant-oat01-compact" } });
+    const sbxHost = await connectHost(cell);
+    const host = await connectHost(cell, "brain");
+    const sbx = await adminJson("/v1/sandboxes", { body: { cell } }, 201);
+    await nextCommands(sbxHost.ws, (c) => c.type === "sandbox_create");
+    const agent = (await adminJson("/v1/agents", { body: { role: "worker", sandbox: sbx.sandbox, cell } }, 201)).agent as string;
+    const [start] = await nextCommands(host.ws, isStartOf(agent));
+    await setLaunch(agent, { idle: IDLE });
+    const s = { host, agent, start };
+    const ws = await runner(s as any);
+    // The brain exits idle: nothing runs.
+    ws.close();
+    const seq = sendEvents(host.ws, [{ ts_ms: Date.now(), type: "agent_exited", agent, reason: "idle", epoch: start.epoch }]);
+    await host.ws.next("ack", (m) => m.up_to >= seq);
+    await eventually("the brain to be released", async () => ((await agentStub(agent).info()) as any).brain === null);
+
+    const woken: string[] = [];
+    const wake = (SandboxDO.prototype as any).wake;
+    const info = (SandboxDO.prototype as any).info;
+    (SandboxDO.prototype as any).wake = function (this: unknown, ...a: unknown[]) {
+      woken.push("wake");
+      return wake.apply(this, a);
+    };
+    // As if suspended and unplaced, so a resolve would place it.
+    (SandboxDO.prototype as any).info = async function (this: unknown, ...a: unknown[]) {
+      return { ...(await info.apply(this, a)), host: null, placing: null, state: "suspended" };
+    };
+    try {
+      await queueCompact(agent);
+      await nextCommands(host.ws, isStartOf(agent));
+      await runInDurableObject(agentStub(agent), (i: AgentDO) => (i as any).resolveHands("req_compact"));
+      expect(woken).toEqual([]);
+      await adminJson(`/v1/agents/${agent}/turns`, { body: { text: "real work" } }, 201);
+      await eventually("the sandbox to be woken for it", () => woken.length > 0);
+    } finally {
+      (SandboxDO.prototype as any).wake = wake;
+      (SandboxDO.prototype as any).info = info;
+    }
+  });
 });
 
 describe("restarting with compaction", () => {

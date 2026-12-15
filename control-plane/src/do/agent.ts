@@ -506,9 +506,9 @@ export class AgentDO extends DurableObject<Env> {
   // State
   // ---------------------------------------------------------------------------------------------
 
-  /** Work for a brain: a turn running or queued. A compact turn left running by a brain that's gone isn't: it is never redone. */
+  /** Work for a brain: a turn running or queued. */
   private hasWork(info: AgentInfo): boolean {
-    return (info.current_turn !== null && this.queue.kindOf(info.current_turn) !== "compact") || this.queue.hasQueued();
+    return info.current_turn !== null || this.queue.hasQueued();
   }
 
   /** The agent's only work is compacting (no hands): its sandbox isn't woken for it. */
@@ -898,7 +898,9 @@ export class AgentDO extends DurableObject<Env> {
     // Only between turns, when asked: nothing runs and nothing is queued to start, checked in the step
     // that records the restart, so no turn can be admitted between the check and the restart that would cut it.
     if (when === "idle") {
-      const running = info.current_turn;
+      // A compaction never makes the agent busy: a queued one is dropped, a running one is cut by the restart.
+      this.queue.dropQueuedCompact();
+      const running = info.current_turn !== null && this.queue.kindOf(info.current_turn) !== "compact" ? info.current_turn : null;
       const next = running === null ? this.queue.nextQueued() : undefined;
       if (running !== null || next !== undefined) {
         throw new NestError(ErrorCodes.BUSY, running !== null ? `turn ${running} is running` : `turn ${next} is queued to start`, 409, true);
@@ -1337,6 +1339,12 @@ export class AgentDO extends DurableObject<Env> {
   private async release(host: string, epoch: number, reason: AgentExitReason): Promise<boolean> {
     let d: ReturnType<typeof brainRelease> = null;
     const info = this.update((i) => {
+      // A compaction its brain didn't finish ends with it: nothing redoes one. Before the release is decided, so
+      // what was mirrored to it, back as a turn, is work that wakes the agent.
+      if (!i.ended && i.current_turn && this.queue.kindOf(i.current_turn) === "compact" && brainRelease(i, host, epoch, reason, false)) {
+        this.queue.complete(i.current_turn);
+        i.current_turn = null;
+      }
       d = brainRelease(i, host, epoch, reason, this.hasWork(i));
       if (d) Object.assign(i, d.patch);
       // Ended for good: the turn it was in is dropped with it (no brain will recover it).
@@ -1364,7 +1372,11 @@ export class AgentDO extends DurableObject<Env> {
     // Every start wanted before the stop ends here, with its alarm (N20); a run in flight finds the
     // intent changed at its re-check (`unchanged`).
     const waited = this.load().intent !== null;
-    const info = this.update((i) => Object.assign(i, NO_INTENT, { stop_epoch: i.agent_epoch, stop_quiet: true }));
+    const info = this.update((i) => {
+      // A compaction queued before the stop is for a cache the stop lets go: dropped, so it holds up nothing.
+      this.queue.dropQueuedCompact();
+      Object.assign(i, NO_INTENT, { stop_epoch: i.agent_epoch, stop_quiet: true });
+    });
     // Wakes armed before the stop (a release's, a sandbox move's) are for work the stop ends too.
     await Promise.all([this.deadlines.clear("intent"), this.deadlines.clear("wake"), this.deadlines.clear("wake_after_exit"), this.deadlines.clear("compact")]);
     if (waited) await this.brainWaitEnded(info);
@@ -2904,11 +2916,16 @@ export class AgentDO extends DurableObject<Env> {
     const prior = requestId ? this.queue.turnFor(requestId) : undefined;
     if (prior) return prior;
     this.refuseEnded(info, "turns");
+    // A brain started only to compact didn't wake the sandbox: real work does, alongside (best effort, as at a start).
+    const wakeSandbox = !!info.hands && input.kind !== "compact" && this.onlyCompaction(info);
     const turn = this.queue.enqueue(input, requestId);
     if (tainted) this.kvPut("read_tainted", true);
     if (external) this.inputArrived();
     await this.pump();
     await this.wake();
+    if (wakeSandbox) {
+      await this.sandboxStub(info.hands!.sandbox).wake().catch((e: unknown) => console.warn(`agent ${info.agent}: waking ${info.hands!.sandbox} for a turn failed`, e));
+    }
     return turn;
   }
 

@@ -8,7 +8,7 @@ import { clientSender, OPERATOR_SENDER } from "./lib/senders";
 import { asNestError, errorResponse, json, NestError, newId, timingSafeEqual } from "./lib/util";
 import { checkHealth, healthProbes } from "./lib/health";
 import { CONFIG_DIGEST } from "./lib/build";
-import { CompactionInput, EnrollRequest, LaunchConfig, MAX_FILE_BYTES, MAX_INBOX_FILES, ToolRule } from "./protocol/control";
+import { CompactionInput, EnrollRequest, LaunchConfig, LaunchInput, MAX_FILE_BYTES, MAX_INBOX_FILES, ToolRule } from "./protocol/control";
 import { createHash } from "node:crypto";
 import { contentDisposition, FILE_ID, fileKey, mediaType } from "./lib/files";
 import { Capability, CatalogName, EntryName, OperatorOverrides, RemovedRepoFields, type SpawnerOverrides, type Template, TemplateInput } from "./lib/spec";
@@ -1001,7 +1001,7 @@ export const ROUTES: Route[] = [
       captain: z.string().startsWith("agt_").optional(),
       // Parsed by who asks: the operator's `OperatorOverrides`, a client's `SpawnerOverrides`.
       overrides: z.unknown().optional(),
-      launch: LaunchConfig.optional(),
+      launch: LaunchInput.optional(),
       rules: z.array(ToolRule).optional(),
       // Grants for the agent (docs/agents/tools/#grants), checked below. The previous meaning, a list of
       // tool names, is refused, so a client still sending one never silently gets the template's wider tool set.
@@ -1045,6 +1045,7 @@ export const ROUTES: Route[] = [
         }, scope);
       } else {
         const o = OperatorOverrides.extend({
+          launch: LaunchInput.optional(),
           // `params` is gone (the task ledger's `ledger` was the only one): refused, not silently dropped, for one release.
           params: z.never({ error: "overrides.params is no longer accepted: the task ledger left the platform" }).optional(),
         }).optional().safeParse(r.overrides);

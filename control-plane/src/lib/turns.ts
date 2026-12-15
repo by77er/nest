@@ -120,6 +120,11 @@ export class TurnQueue {
     return this.insert(input, this.ord("MAX") + 1, requestId, null, now);
   }
 
+  /** Drop every queued compact turn (a stop, an idle restart: a compaction never waits for them); how many. */
+  dropQueuedCompact(): number {
+    return this.apply("drop", `status = '${TURN.queued}' AND json_extract(input, '$.kind') = 'compact'`);
+  }
+
   /** The kinds of the queued turns, in order. */
   queuedKinds(): TurnInput["kind"][] {
     return this.sql.exec<{ input: string }>(`SELECT input FROM turns WHERE status = '${TURN.queued}' ORDER BY ord`).toArray()

@@ -234,6 +234,8 @@ export const LaunchConfig = z.object({
   compaction: Compaction.optional(),
 });
 export type LaunchConfig = z.output<typeof LaunchConfig>;
+/** A launch as a caller writes it (a template, an operator's spawn): `compaction` strict, as `CompactionInput`. */
+export const LaunchInput = LaunchConfig.extend({ compaction: CompactionInput.optional() });
 
 /** BrokerDO's name of the default Claude setup token; a named one is `<this>:<name>`. */
 export const SETUP_TOKEN_SECRET = "claude_oauth_token";

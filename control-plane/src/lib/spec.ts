@@ -4,7 +4,7 @@
 // against them gives the agent's stored spec. Everything here is pure and synchronous: the catalog
 // is passed in, nothing is awaited, and errors are returned, not thrown.
 import { z } from "zod";
-import { type Compaction, Credential, LaunchConfig, setupTokenSecret, ToolRule } from "../protocol/control";
+import { type Compaction, Credential, LaunchConfig, LaunchInput, setupTokenSecret, ToolRule } from "../protocol/control";
 import { capabilityNameClash, checkMcpUrl, grantOf, type McpGrant, McpSource } from "./mcp";
 import { isClientMcpAuth } from "./mcp-auth";
 import { ClientInjections, type HeldInjection, holdInjections, narrowInjections } from "./client-secrets";
@@ -122,7 +122,7 @@ export const Template = z.object({
 });
 export type Template = z.output<typeof Template>;
 /** A template as a route takes it: {@link Template}, and the removed fields only when they grant nothing (dropped). */
-export const TemplateInput = Template.extend(RemovedRepoFields).transform((t): Template => withoutRemovedRepoFields(t));
+export const TemplateInput = Template.extend({ ...RemovedRepoFields, launch: LaunchInput }).transform((t): Template => withoutRemovedRepoFields(t));
 
 /**
  * What the operator may change at spawn (the admin API only; it holds the root): replace the launch
