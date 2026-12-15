@@ -557,6 +557,9 @@ pub enum TurnInputKind {
     AskAnswer,
     /// Continuation after a crash/move ("you were interrupted, here's what happened since").
     Recovery,
+    /// Compact the idle session (docs/agents/compaction/): `/compact`, in a process of its own.
+    /// Sent only to a runner whose hello has `compact`.
+    Compact,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -604,6 +607,10 @@ pub enum AgentEventBody {
         stop_reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
+        /// Tokens in the context at the turn's end: its last request's input, or a compaction's
+        /// result. Absent when the turn made no request.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_tokens: Option<u64>,
     },
     RateLimited {
         #[serde(default, skip_serializing_if = "Option::is_none")]

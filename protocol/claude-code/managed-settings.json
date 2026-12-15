@@ -142,8 +142,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/lib/nest/nest hook",
-            "async": true
+            "command": "/usr/lib/nest/nest hook --sync --event PreCompact",
+            "timeout": 10
           }
         ]
       }

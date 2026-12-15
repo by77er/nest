@@ -204,11 +204,29 @@ export const SystemPrompt = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("replace"), text: z.string() }),
 ]);
 
+/**
+ * How Claude Code compacts an agent's context (docs/agents/compaction/). Every field is optional: absent
+ * is Claude Code's default. Bounds are `compactionProblem`'s (lib/spec.ts), checked where a launch is
+ * written and used, so a stored value still parses.
+ */
+export const Compaction = z.object({
+  /** `false`: Claude Code never compacts on its own (`autoCompactEnabled: false`). */
+  auto: z.boolean().optional(),
+  /** The window automatic compaction is measured against (`autoCompactWindow`). */
+  window_tokens: z.number().int().optional(),
+  /** What every summary must keep: the `PreCompact` hook's output. */
+  instructions: z.string().optional(),
+  /** AgentDO compacts an idle agent's context while its prompt cache is still warm. */
+  idle: z.object({ after_s: z.number().int().optional(), min_tokens: z.number().int().optional() }).optional(),
+});
+export type Compaction = z.output<typeof Compaction>;
+
 export const LaunchConfig = z.object({
   model: z.string().optional(),
   effort: z.string().optional(),
   builtin_tools: z.array(z.string()),
   system_prompt: SystemPrompt,
+  compaction: Compaction.optional(),
 });
 export type LaunchConfig = z.output<typeof LaunchConfig>;
 
@@ -464,6 +482,8 @@ export const RunnerHello = z.object({
   tools_changed: z.boolean().optional(),
   /** The runner puts `InboxMessage.files` in the sandbox and may send `file_upload`; absent from older runners, which are sent no `files`. */
   files: z.boolean().optional(),
+  /** The runner runs a `compact` turn; absent from older runners, which are sent none. */
+  compact: z.boolean().optional(),
 });
 
 export const ToolCall = z.object({

@@ -82,6 +82,20 @@ fn result_events(r: &ResultMessage) -> Vec<AgentEventBody> {
 }
 
 /// Parse a Messages-API-style usage object.
+/// Tokens in the context after this line, if it says: a main-loop request's input and output, or
+/// what a compaction left (`compact_boundary`'s `post_tokens`). A subagent's requests don't count.
+pub fn context_tokens(out: &StreamOut) -> Option<u64> {
+    match out {
+        StreamOut::Assistant { message, parent_tool_use_id: None, .. } => {
+            let u = message.get("usage")?;
+            let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+            Some(n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens") + n("output_tokens"))
+        }
+        StreamOut::System(SystemMessage::CompactBoundary { compact_metadata }) => compact_metadata.get("post_tokens").and_then(Value::as_u64),
+        _ => None,
+    }
+}
+
 pub fn usage_from(v: &Value, cost: Option<f64>) -> Usage {
     let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
     Usage {

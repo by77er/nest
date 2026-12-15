@@ -312,6 +312,7 @@ async fn run(
         let mut inner = agent.inner.lock().unwrap();
         inner.session = session_id.clone();
         inner.transcript = Some(transcript.clone());
+        inner.compact_instructions = s.start.launch.compaction.as_ref().and_then(|c| c.instructions.clone()).filter(|t| !t.trim().is_empty());
     }
     // Ask AgentDO for the hands target while the slow steps run, for the first call.
     crate::hands::prefetch_target(agent.clone());
@@ -330,7 +331,7 @@ async fn run(
         anyhow::bail!("cancelled before spawning Claude Code");
     }
 
-    let proc = spawn_claude(&rt, &agent, &launch, &args_session)?;
+    let proc = spawn_claude(&rt, &agent, &launch, &args_session, false)?;
     let opened = session::spawn(rt.clone(), agent.clone(), s.start.session_ws_url.clone(), transcript, session_id.clone(), out_rx);
     agent.emit(AgentEventBody::StateChanged { state: AgentState::Starting, detail: None });
     {
@@ -355,8 +356,8 @@ struct Proc {
     stdin: StdinWriter,
 }
 
-fn spawn_claude(rt: &Runtime, agent: &Arc<Agent>, launch: &Launch, session: &SessionArgs) -> anyhow::Result<Proc> {
-    let args = claude::args(&launch.launch, &launch.config_dir, session);
+fn spawn_claude(rt: &Runtime, agent: &Arc<Agent>, launch: &Launch, session: &SessionArgs, commands: bool) -> anyhow::Result<Proc> {
+    let args = claude::args(&launch.launch, &launch.config_dir, session, commands);
     let mut child = claude_cmd(rt, &launch.env)
         .args(&args)
         .stdin(Stdio::piped())
@@ -653,8 +654,8 @@ impl Actor {
             Effect::Sigint | Effect::KillGroup => {}
             Effect::CancelHands => self.agent.cancel_hands(),
             Effect::Emit { body, turn } => self.agent.emit_with_turn(body, turn),
-            Effect::Respawn => {
-                let respawned = self.respawn();
+            Effect::Respawn { commands } => {
+                let respawned = self.respawn(commands);
                 if let Err(e) = &respawned {
                     tracing::error!(agent = %self.agent.id, "resume after idle exit failed: {e:#}");
                 }
@@ -729,6 +730,9 @@ impl Actor {
                 }
             }
         }
+        if let Some(n) = stream::context_tokens(&out) {
+            self.step(Input::Context(n));
+        }
         let turn = self.brain.turn().cloned();
         for body in stream::events_for(&out) {
             self.agent.emit_with_turn(body, turn.clone());
@@ -743,12 +747,13 @@ impl Actor {
         }
     }
 
-    /// Start Claude Code again on the same session (`--resume <current session file>`).
-    fn respawn(&mut self) -> anyhow::Result<()> {
+    /// Start Claude Code again on the same session (`--resume <current session file>`), with slash
+    /// commands on only for a compact turn (`commands`).
+    fn respawn(&mut self, commands: bool) -> anyhow::Result<()> {
         let path = self.agent.inner.lock().unwrap().transcript.clone().ok_or_else(|| anyhow::anyhow!("no session file to resume"))?;
         let session = SessionArgs::Resume { path: path.to_string_lossy().into_owned(), fork: false };
-        let proc = spawn_claude(&self.rt, &self.agent, &self.launch, &session)?;
-        tracing::info!(agent = %self.agent.id, pid = proc.pid, "resumed Claude Code for queued input");
+        let proc = spawn_claude(&self.rt, &self.agent, &self.launch, &session, commands)?;
+        tracing::info!(agent = %self.agent.id, pid = proc.pid, commands, "resumed Claude Code for queued input");
         self.pid = proc.pid;
         self.stdin = proc.stdin;
         self.auth_reported = false;
@@ -838,7 +843,7 @@ mod tests {
         let agent = Agent::new(AgentId("agt_t".into()), nest_protocol::model::Epoch(1), std::env::temp_dir(), hands, vec![], 0, cmd_tx, out_tx);
         assert!(rt.register(agent.clone(), rt.fence_gen()).is_ok());
         let (stdin_tx, stdin) = mpsc::channel(STDIN_QUEUE);
-        let launch = LaunchConfig { model: None, effort: None, builtin_tools: vec![], system_prompt: SystemPrompt::Append { text: String::new() } };
+        let launch = LaunchConfig { model: None, effort: None, builtin_tools: vec![], system_prompt: SystemPrompt::Append { text: String::new() }, compaction: None };
         let proc = Proc { pid: 0, stdin: StdinWriter { tx: Some(stdin_tx), task: None } };
         let mut actor = Actor::new(rt, agent, Launch { launch, config_dir: String::new(), env: vec![] }, proc, "oauth_token".into());
         actor.auth_reported = true;

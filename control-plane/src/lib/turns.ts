@@ -203,8 +203,17 @@ export class TurnQueue {
   recover(turn: string, notes: string[], now = Date.now()): boolean {
     const row = this.sql.exec<{ input: string }>("SELECT input FROM turns WHERE turn = ?", turn).toArray()[0];
     if (!row || this.apply("recover", "turn = ?", turn) === 0) return false;
-    this.insert(recoveryInput(JSON.parse(row.input) as TurnInput & StoredFiles, notes), this.ord("MIN") - 1, null, turn, now);
+    const input = JSON.parse(row.input) as TurnInput & StoredFiles;
+    // A compaction cut short has nothing to continue: the session is as it was, and the next idle period compacts it.
+    if (input.kind === "compact") return false;
+    this.insert(recoveryInput(input, notes), this.ord("MIN") - 1, null, turn, now);
     return true;
+  }
+
+  /** The kind of `turn`'s input, if it is stored. */
+  kindOf(turn: string): TurnInput["kind"] | undefined {
+    const row = this.sql.exec<{ input: string }>("SELECT input FROM turns WHERE turn = ?", turn).toArray()[0];
+    return row ? (JSON.parse(row.input) as TurnInput).kind : undefined;
   }
 
   /**

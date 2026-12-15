@@ -543,6 +543,36 @@ pub struct LaunchConfig {
     /// Value for `--tools` (built-ins that don't touch the host). Empty for captains.
     pub builtin_tools: Vec<String>,
     pub system_prompt: SystemPrompt,
+    /// How Claude Code compacts this agent's context. Absent: its defaults (docs/agents/compaction/).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<Compaction>,
+}
+
+/// A launch's compaction settings (docs/agents/compaction/). Every field is optional; absent means
+/// Claude Code's default, and the runner passes `--settings` only when one is set.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compaction {
+    /// `false`: Claude Code never compacts on its own (`autoCompactEnabled: false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto: Option<bool>,
+    /// The context window automatic compaction is measured against (`autoCompactWindow`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_tokens: Option<u64>,
+    /// What every summary must keep: the `PreCompact` hook's output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// AgentDO's compaction of an idle agent's context while its prompt cache is warm. The runner
+    /// ignores it; it is carried so the launch round-trips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle: Option<IdleCompaction>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdleCompaction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -869,6 +899,10 @@ pub struct RunnerHello {
     /// `files`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub files: bool,
+    /// This runner runs a [`TurnInputKind::Compact`](crate::model::TurnInputKind::Compact) turn.
+    /// Absent (false) from runners of the previous release, which are sent none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

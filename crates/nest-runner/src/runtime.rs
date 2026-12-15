@@ -327,6 +327,8 @@ pub struct AgentInner {
     /// that one ([`Agent::drop_target_if`]) and never a fresher target another call stored.
     pub target_gen: u64,
     pub cache: Option<AgentCache>,
+    /// The launch's compaction instructions, which the `PreCompact` hook prints.
+    pub compact_instructions: Option<String>,
     /// Which mirrored inbox messages the hooks handed out (with `cache.inbox`, under this lock).
     pub mirror: InboxMirror,
     /// The turn running now; written only by the actor, from its brain.

@@ -265,7 +265,7 @@ export function decideEgress(policy: EgressPolicy, host: string, port: number, n
 // --- Canonical agent events ------------------------------------------------------------------------
 
 /** `event_batch` is no longer sent (workstream event batches left the platform); a turn the previous release queued still parses. */
-export const TurnInputKind = z.enum(["user", "event_batch", "inbox", "ask_answer", "recovery"]);
+export const TurnInputKind = z.enum(["user", "event_batch", "inbox", "ask_answer", "recovery", "compact"]);
 export type TurnInputKind = z.output<typeof TurnInputKind>;
 
 export const Usage = z.object({
@@ -331,7 +331,11 @@ export const AgentEventVariants = [
   z.object({
     ...agentEventBase, type: z.literal("tool_result"), call_id: z.string(), is_error: z.boolean(), summary: z.string().optional(),
   }),
-  z.object({ ...agentEventBase, type: z.literal("turn_completed"), stop_reason: z.string(), usage: Usage.optional() }),
+  z.object({
+    ...agentEventBase, type: z.literal("turn_completed"), stop_reason: z.string(), usage: Usage.optional(),
+    /** Tokens in the context at the turn's end (its last request's input, or a compaction's result); absent from older runners. */
+    context_tokens: U64.optional(),
+  }),
   z.object({
     ...agentEventBase, type: z.literal("rate_limited"), retry_after_ms: U64.optional(), detail: z.string(),
   }),

@@ -632,10 +632,14 @@ pub mod hook {
         pub input: serde_json::Value,
     }
 
-    /// runner → sync hook. `output` is printed verbatim to stdout.
-    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    /// runner → sync hook. `output` is printed to stdout as JSON, unless `text` is set: then
+    /// `text` is printed as it is, and nothing else (a `PreCompact` hook's stdout is the
+    /// compaction's instructions, not JSON).
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
     pub struct HookDecisionResponse {
         pub output: HookOutput,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub text: Option<String>,
     }
 
     /// Claude Code synchronous hook JSON output (subset we use).
@@ -723,7 +727,7 @@ pub mod hook {
     }
 
     /// Hook events wired to `nest hook --sync` (decision via `HOOK_SOCK`). All others are async.
-    pub const SYNC_EVENTS: &[&str] = &["SessionStart", "PreToolUse", "PermissionRequest", "PostToolUse", "Stop"];
+    pub const SYNC_EVENTS: &[&str] = &["SessionStart", "PreToolUse", "PermissionRequest", "PostToolUse", "Stop", "PreCompact"];
     /// Hook events wired as async tracking hooks.
     pub const ASYNC_EVENTS: &[&str] = &[
         "UserPromptSubmit",
@@ -732,14 +736,14 @@ pub mod hook {
         "Elicitation",
         "SubagentStart",
         "SubagentStop",
-        "PreCompact",
         "PostCompact",
         "StopFailure",
         "SessionEnd",
     ];
 
     /// What `nest hook --sync` prints when the runner is unreachable or times out.
-    /// `PreToolUse`/`PermissionRequest` fail closed; `SessionStart`/`Stop` fail open (no output).
+    /// `PreToolUse`/`PermissionRequest` fail closed; the others fail open (no output: a
+    /// `PreCompact` then compacts without the launch's instructions).
     pub fn fallback_output(hook_event_name: &str) -> Option<HookOutput> {
         let reason = "nest runner unavailable".to_string();
         match hook_event_name {
@@ -986,9 +990,25 @@ pub mod claude {
         String::from_utf8(out).expect("ascii")
     }
 
+    /// The `--settings` JSON for a launch's compaction (`autoCompactEnabled`, `autoCompactWindow`),
+    /// or none when it sets neither (the launch's command line is then what it was before them).
+    pub fn settings(launch: &LaunchConfig) -> Option<String> {
+        let c = launch.compaction.as_ref()?;
+        let mut m = serde_json::Map::new();
+        if let Some(auto) = c.auto {
+            m.insert("autoCompactEnabled".into(), auto.into());
+        }
+        if let Some(w) = c.window_tokens {
+            m.insert("autoCompactWindow".into(), w.into());
+        }
+        (!m.is_empty()).then(|| serde_json::Value::Object(m).to_string())
+    }
+
     /// Exact argv (without the program). `config_dir` holds [`PROMPT_FILE`] and
-    /// [`MCP_CONFIG_FILE`].
-    pub fn args(launch: &LaunchConfig, config_dir: &str, session: &SessionArgs) -> Vec<String> {
+    /// [`MCP_CONFIG_FILE`]. `commands`: slash commands are on, for a process that runs only a
+    /// compact turn (`/compact`); every other process has them off, so no turn's text is ever
+    /// read as a command or skill.
+    pub fn args(launch: &LaunchConfig, config_dir: &str, session: &SessionArgs, commands: bool) -> Vec<String> {
         let mut a: Vec<String> = [
             "-p",
             "--input-format",
@@ -1008,7 +1028,12 @@ pub mod claude {
         allowed.extend(launch.builtin_tools.iter().cloned());
         a.push("--allowedTools".into());
         a.push(allowed.join(","));
-        a.push("--disable-slash-commands".into());
+        if !commands {
+            a.push("--disable-slash-commands".into());
+        }
+        if let Some(json) = settings(launch) {
+            a.extend(["--settings".into(), json]);
+        }
         let flag = match &launch.system_prompt {
             SystemPrompt::Append { .. } => "--append-system-prompt-file",
             SystemPrompt::Replace { .. } => "--system-prompt-file",
@@ -1108,6 +1133,11 @@ pub mod claude {
     }
 
     impl StreamIn {
+        /// The compact turn's message (`/compact`, run only by a process with slash commands on).
+        pub fn compact() -> Self {
+            Self::user_text("/compact")
+        }
+
         pub fn user_text(text: &str) -> Self {
             StreamIn::User {
                 message: UserMessageParam {
@@ -1127,7 +1157,13 @@ pub mod claude {
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum StreamOut {
         System(SystemMessage),
-        Assistant { message: serde_json::Value, session_id: String },
+        Assistant {
+            message: serde_json::Value,
+            session_id: String,
+            /// Set on a subagent's messages.
+            #[serde(default)]
+            parent_tool_use_id: Option<String>,
+        },
         User { message: serde_json::Value, session_id: String },
         Result(ResultMessage),
         RateLimitEvent { rate_limit_info: serde_json::Value, session_id: String },
@@ -1157,6 +1193,11 @@ pub mod claude {
             error_status: Option<u16>,
             error: String,
             session_id: String,
+        },
+        /// A compaction finished (`compact_metadata.post_tokens`: the context it left).
+        CompactBoundary {
+            #[serde(default)]
+            compact_metadata: serde_json::Value,
         },
         #[serde(other)]
         Other,
@@ -1335,6 +1376,7 @@ mod tests {
             effort: None,
             builtin_tools: tools.iter().map(|s| s.to_string()).collect(),
             system_prompt: prompt,
+            compaction: None,
         }
     }
 
@@ -1345,6 +1387,7 @@ mod tests {
             &l,
             "/var/lib/nest/agents/agt_w",
             &claude::SessionArgs::New { uuid: "0b6c7f6e-8f4c-4a7b-9a51-2f1d3c4b5a69".into() },
+            false,
         );
         let expected: Vec<String> = [
             "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
@@ -1381,7 +1424,7 @@ mod tests {
         l.model = Some("opus".into());
         let path = claude::transcript_path("/var/lib/nest/agents/agt_c", paths::EMPTY_CWD, "5d0f9a8e-1c2b-4d3e-8f7a-6b5c4d3e2f1a");
         assert_eq!(path, "/var/lib/nest/agents/agt_c/projects/-var-lib-nest-empty/5d0f9a8e-1c2b-4d3e-8f7a-6b5c4d3e2f1a.jsonl");
-        let args = claude::args(&l, "/var/lib/nest/agents/agt_c", &claude::SessionArgs::Resume { path: path.clone(), fork: true });
+        let args = claude::args(&l, "/var/lib/nest/agents/agt_c", &claude::SessionArgs::Resume { path: path.clone(), fork: true }, false);
         let i = args.iter().position(|a| a == "--tools").unwrap();
         assert_eq!(args[i + 1], "");
         assert!(args.windows(2).any(|w| w == ["--system-prompt-file", "/var/lib/nest/agents/agt_c/nest-system-prompt.md"]));
@@ -1389,6 +1432,31 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--model", "opus"]));
         assert_eq!(&args[args.len() - 3..], &["--resume".to_string(), path, "--fork-session".to_string()]);
         assert!(!args.iter().any(|a| a == "--bare" || a == "--safe-mode" || a == "--session-id"));
+    }
+
+    /// Compaction settings go in one `--settings` JSON, only when set; a compact turn's process
+    /// (and only it) has slash commands on.
+    #[test]
+    fn compaction_args() {
+        use crate::control::{Compaction, IdleCompaction};
+        let resume = claude::SessionArgs::Resume { path: "/s.jsonl".into(), fork: false };
+        let mut l = launch(crate::control::SystemPrompt::Append { text: "w".into() }, &[]);
+        let plain = claude::args(&l, "/c", &resume, false);
+        assert!(plain.iter().any(|a| a == "--disable-slash-commands"));
+        assert!(!plain.iter().any(|a| a == "--settings"));
+        // Instructions and idle settings alone change nothing on the command line.
+        l.compaction = Some(Compaction {
+            instructions: Some("keep the plan".into()),
+            idle: Some(IdleCompaction { after_s: Some(3300), min_tokens: None }),
+            ..Compaction::default()
+        });
+        assert_eq!(claude::args(&l, "/c", &resume, false), plain);
+        l.compaction = Some(Compaction { auto: Some(false), window_tokens: Some(150_000), ..Compaction::default() });
+        let args = claude::args(&l, "/c", &resume, false);
+        assert!(args.windows(2).any(|w| w == ["--settings", r#"{"autoCompactEnabled":false,"autoCompactWindow":150000}"#]));
+        let compact = claude::args(&l, "/c", &resume, true);
+        assert!(!compact.iter().any(|a| a == "--disable-slash-commands"));
+        assert_eq!(compact.len(), args.len() - 1);
     }
 
     #[test]
@@ -1449,6 +1517,7 @@ mod tests {
             kinds.push(match m {
                 claude::StreamOut::System(claude::SystemMessage::Init { .. }) => "init",
                 claude::StreamOut::System(claude::SystemMessage::ApiRetry { .. }) => "api_retry",
+                claude::StreamOut::System(claude::SystemMessage::CompactBoundary { .. }) => "compact_boundary",
                 claude::StreamOut::System(claude::SystemMessage::Other) => "system_other",
                 claude::StreamOut::Assistant { .. } => "assistant",
                 claude::StreamOut::User { .. } => "user",
@@ -1458,7 +1527,7 @@ mod tests {
                 claude::StreamOut::Other => "other",
             });
         }
-        for k in ["init", "api_retry", "assistant", "user", "result", "rate_limit_event", "control_response", "other", "system_other"] {
+        for k in ["init", "api_retry", "compact_boundary", "assistant", "user", "result", "rate_limit_event", "control_response", "other", "system_other"] {
             assert!(kinds.contains(&k), "stream-out.jsonl lacks a {k} line");
         }
         let input = std::fs::read_to_string(dir.join("stream-in.jsonl")).unwrap();

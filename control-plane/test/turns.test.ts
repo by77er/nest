@@ -195,6 +195,18 @@ describe("TurnQueue holds every write to the step", () => {
     });
   });
 
+  it("a compact turn cut short is interrupted, never redone: the next idle period compacts again", async () => {
+    await withQueue((q) => {
+      q.enqueue({ kind: "compact", text: "" });
+      const c = q.claimNext()!.turn;
+      expect(q.kindOf(c)).toBe("compact");
+      expect(q.recover(c, ["Restarted."])).toBe(false);
+      expect(q.list().map((t) => [t.input.kind, t.status])).toEqual([["compact", "interrupted"]]);
+      expect(q.hasQueued()).toBe(false);
+      expect(q.kindOf("trn_none")).toBeUndefined();
+    });
+  });
+
   it("prune settles by age what can't end on its own: a stale active turn that isn't the agent's, a message mirrored to a turn long gone", async () => {
     await withQueue((q, sql) => {
       const old = 1000;

@@ -183,7 +183,7 @@ describe("only the agent's owner", () => {
     expect(await stored(agent)).toEqual({ model: "opus", effort: null });
     const ok = await asClient(owner.token, `/v1/agents/${agent}/start`, { restart: true, launch: { model: "sonnet" } });
     expect(ok.status, JSON.stringify(ok.body)).toBe(200);
-    expect(ok.body.launch).toEqual({ model: "sonnet", effort: null });
+    expect(ok.body.launch).toEqual({ model: "sonnet", effort: null, compaction: null });
     await nextCommands(host.ws, isKillOf(agent));
     const seq = sendEvents(host.ws, [{ ts_ms: Date.now(), type: "agent_exited", agent, reason: "stopped", epoch: 1 }]);
     await host.ws.next("ack", (m) => m.up_to >= seq);
