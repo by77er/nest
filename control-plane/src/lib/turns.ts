@@ -125,6 +125,11 @@ export class TurnQueue {
     return this.apply("drop", `status = '${TURN.queued}' AND json_extract(input, '$.kind') = 'compact'`);
   }
 
+  /** Drop one claimed turn that was never sent (`pump`); whether it was. */
+  dropClaimed(turn: string): boolean {
+    return this.apply("drop", `turn = ? AND status = '${TURN.active}'`, turn) > 0;
+  }
+
   /** The kinds of the queued turns, in order. */
   queuedKinds(): TurnInput["kind"][] {
     return this.sql.exec<{ input: string }>(`SELECT input FROM turns WHERE status = '${TURN.queued}' ORDER BY ord`).toArray()

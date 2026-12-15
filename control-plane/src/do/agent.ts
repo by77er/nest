@@ -2595,7 +2595,9 @@ export class AgentDO extends DurableObject<Env> {
       i.start_timeouts = 0;
     });
     // Q4, in the step that cleared `current_turn`: nothing can start another turn ahead of it.
-    if (recovered) this.queue.recover(recovered, this.recoveryNotes(info));
+    // A compaction isn't redone: it ends (what was mirrored to it comes back as a turn, which the pump below sends).
+    if (recovered && this.queue.kindOf(recovered) === "compact") this.queue.complete(recovered);
+    else if (recovered) this.queue.recover(recovered, this.recoveryNotes(info));
     const armed = this.armPhase(info.brain);
     this.sql.exec("DELETE FROM seg_buffer WHERE base < ?", info.recv_base);
     if (dropped) this.deleteStreamsAbove(info);
@@ -2943,7 +2945,7 @@ export class AgentDO extends DurableObject<Env> {
     // prompt; with a turn queued behind it, which it would only delay; or stale (its brain took long to come, so the
     // prompt cache it was for has likely gone, and the next turn would wait for a cold compaction).
     if (compact && (!at.runner_compact || this.queue.hasQueued() || Date.now() - next.created_ms > COMPACT_STALE_MS)) {
-      this.queue.complete(next.turn);
+      this.queue.dropClaimed(next.turn);
       return this.pump();
     }
     const info = this.update((i) => {
@@ -3000,7 +3002,8 @@ export class AgentDO extends DurableObject<Env> {
     const info = this.load();
     // Only for a runner that can (its last hello said `compact`); `pump` checks again at send.
     // Not after an operator's stop either: nothing would run it, and it would hold up a `when: "idle"` restart.
-    if (info.ended || quietSinceStop(info) || !info.launch?.compaction?.idle || !info.runner_compact || info.current_turn || this.queue.hasQueued()) return;
+    // Nor for an errored agent: its start would fail again, and tell its client of work it never asked for.
+    if (info.ended || quietSinceStop(info) || agentState(info) === "errored" || !info.launch?.compaction?.idle || !info.runner_compact || info.current_turn || this.queue.hasQueued()) return;
     await this.enqueueTurn({ kind: "compact", text: "" }, undefined, false, false);
   }
 
@@ -3184,10 +3187,13 @@ export class AgentDO extends DurableObject<Env> {
     if (tainted) this.kvPut("read_tainted", true);
     if (external) this.inputArrived();
     if (info.current_turn) {
+      const compacting = !!info.hands && this.queue.kindOf(info.current_turn) === "compact";
       this.queue.mirror(message, info.current_turn, requestId);
       const wire = this.wireMessage(message);
       this.pushReliable((seq) => ({ type: "inbox", seq, message: wire }));
       this.pushCache();
+      // It comes back as a turn when the compaction ends: its sandbox, not woken for the compaction, wakes now.
+      if (compacting) await this.sandboxStub(info.hands!.sandbox).wake().catch((e: unknown) => console.warn(`agent ${info.agent}: waking ${info.hands!.sandbox} for a message failed`, e));
     } else {
       this.queue.recordAsTurn(message, requestId);
       const input = { kind: "inbox" as const, text: inboxTurnText(message), ...(files.length ? { file_refs: files } : {}) };

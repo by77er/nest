@@ -243,7 +243,7 @@ describe("idle compaction", () => {
     // One already queued (by a release whose runner could, before this one connected) is dropped, not sent.
     await runInDurableObject(agentStub(s.agent), (i: AgentDO) => i.enqueueTurn({ kind: "compact", text: "" }, undefined, false, false));
     const next = await userTurn(s.agent, ws, "next");
-    expect(await turnKinds(s.agent)).toEqual(["user:done", "compact:done", "user:active"]);
+    expect(await turnKinds(s.agent)).toEqual(["user:done", "compact:dropped", "user:active"]);
     expect(next).toMatch(/^trn_/);
     ws.close();
   });
@@ -256,7 +256,7 @@ describe("idle compaction", () => {
       st.storage.sql.exec("UPDATE turns SET created_ms = ?", Date.now() - 6 * 60_000);
     });
     const ws = await runner(s);
-    await eventually("the stale compact turn to be dropped", async () => (await turnKinds(s.agent)).join() === "compact:done");
+    await eventually("the stale compact turn to be dropped", async () => (await turnKinds(s.agent)).join() === "compact:dropped");
     expect(await ws.none("run_turn", 150)).toBe(true);
     ws.close();
 
@@ -267,7 +267,7 @@ describe("idle compaction", () => {
     const w2 = await runner(t);
     const sent = await w2.next("run_turn");
     expect(sent.input.kind).toBe("user");
-    expect(await turnKinds(t.agent)).toEqual(["compact:done", "user:active"]);
+    expect(await turnKinds(t.agent)).toEqual(["compact:dropped", "user:active"]);
     w2.close();
   });
 
@@ -293,6 +293,51 @@ describe("a compaction never holds the agent up", () => {
     expect(await s.host.ws.none("commands", 300, (m) => (m.commands as any[]).some(isStartOf(s.agent)))).toBe(true);
     // An idle restart isn't held up by it.
     expect((await admin(`/v1/agents/${s.agent}/start`, { method: "POST", body: { restart: true, when: "idle", launch: {} } })).status).toBe(200);
+  });
+
+  it("a message sent during a compaction comes back as a turn when the brain dies, and a brain starts for it", async () => {
+    const s = await setup({ idle: IDLE });
+    const ws = await runner(s);
+    await queueCompact(s.agent);
+    await ws.next("run_turn");
+    await adminJson(`/v1/agents/${s.agent}/inbox`, { body: { text: "are you there?" } }, 201);
+    await ws.next("inbox");
+    ws.close();
+    const seq = sendEvents(s.host.ws, [{ ts_ms: Date.now(), type: "agent_exited", agent: s.agent, reason: "crashed", epoch: s.start.epoch }]);
+    await s.host.ws.next("ack", (m) => m.up_to >= seq);
+    await eventually("the message to come back as a turn", async () => (await turnKinds(s.agent)).join() === "compact:done,inbox:queued");
+    const [start] = await nextCommands(s.host.ws, isStartOf(s.agent));
+    expect(start.epoch).toBeGreaterThan(s.start.epoch);
+  });
+
+  it("a new runner process finds a compaction running: it ends, never redone, and what was mirrored to it is sent as a turn", async () => {
+    const s = await setup({ idle: IDLE });
+    const ws = await runner(s);
+    await queueCompact(s.agent);
+    await ws.next("run_turn");
+    await adminJson(`/v1/agents/${s.agent}/inbox`, { body: { text: "still there?" } }, 201);
+    await ws.next("inbox");
+    ws.close();
+    // The same brain's next process (as after a rollback's release left the compaction current).
+    const w2 = await Ws.connect(`/v1/agents/${s.agent}/session`, s.host.host_token);
+    w2.send({ type: "hello", protocol_version: 1, agent: s.agent, host: s.host.host, instance_id: "rin_second", epoch: s.start.epoch, session: SESSION, compact: true });
+    await w2.next("hello_ack");
+    const turn = await w2.next("run_turn");
+    expect(turn.input.kind).toBe("inbox");
+    expect((await turnKinds(s.agent))).toEqual(["compact:done", "inbox:active"]);
+    w2.close();
+  });
+
+  it("an errored agent is not compacted", async () => {
+    const s = await setup({ idle: IDLE });
+    await runInDurableObject(agentStub(s.agent), (_i: AgentDO, st) => {
+      const info = JSON.parse(st.storage.sql.exec<{ value: string }>("SELECT value FROM kv WHERE key = 'info'").one().value);
+      Object.assign(info, { runner_compact: true, lifecycle: "errored", activity: null, state: "errored", brain: null });
+      st.storage.sql.exec("UPDATE kv SET value = ? WHERE key = 'info'", JSON.stringify(info));
+      st.storage.sql.exec("INSERT OR REPLACE INTO deadlines (key, at) VALUES ('compact', 0)");
+    });
+    await runDue(agentStub(s.agent));
+    expect(await turnKinds(s.agent)).toEqual([]);
   });
 
   it("an operator's stop and an idle restart drop a queued compaction; a running one doesn't make the agent busy", async () => {
