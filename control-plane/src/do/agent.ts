@@ -325,6 +325,8 @@ export type StartResult =
 export type RestartResult = StartResult & { launch: { model: string | null; effort: string | null; compaction: Compaction | null } };
 /** A compact turn not sent within this long of being queued is dropped (`pump`). */
 const COMPACT_STALE_MS = 5 * 60_000;
+/** A queued compaction found not yet stale is looked at again this much later. */
+const COMPACT_RECHECK_MS = 30_000;
 /** A condemned brain's escalation runs this long after its kill was sent, and again every so often. */
 const EXIT_WAIT_MS = 60_000;
 /** A kill that couldn't be sent is sent again after this long. */
@@ -2992,18 +2994,47 @@ export class AgentDO extends DurableObject<Env> {
   private compactDeadline(info: AgentInfo, compactTurn: boolean, context: number | undefined): Promise<void> {
     const idle = info.launch?.compaction?.idle;
     const min = idle?.min_tokens ?? COMPACTION.min_tokens.default;
-    if (!idle || compactTurn || info.ended || context === undefined || context < min) return this.deadlines.clear("compact");
+    if (!idle || compactTurn || info.ended) return this.deadlines.clear("compact");
+    // A turn that made no model request (an API error, an interrupt before the first response) reports no
+    // context: the context is as the turn before left it, and so is its deadline.
+    if (context === undefined) return Promise.resolve();
+    if (context < min) return this.deadlines.clear("compact");
     return this.deadlines.set("compact", Date.now() + (idle.after_s ?? COMPACTION.after_s.default) * 1000);
   }
 
-  /** `compact` is due: an agent still idle since the turn that armed it is compacted, as a turn of its own. */
+  /**
+   * `compact` is due: an agent still idle since the turn that armed it is compacted, as a turn of its own.
+   * The same deadline, re-armed when the compaction is queued, gives it up if it is still waiting for a brain
+   * `COMPACT_STALE_MS` later (no brain host had room, or none came up), with its `wake` start when nothing else
+   * waits: so a compaction never keeps a brain host wanted for long, and `pump` would drop it by then anyway.
+   */
   private async idleCompact(): Promise<void> {
     if (!this.exists()) return;
-    const info = this.load();
+    let info = this.load();
+    if (!info.current_turn && this.queue.queuedKinds().includes("compact")) {
+      let dropped = 0;
+      let waited = false;
+      info = this.update((i) => {
+        dropped = this.queue.dropQueuedCompact(Date.now() - COMPACT_STALE_MS);
+        // Only a start that was for work (`wake`): an operator's, a restart's or a drain's stands.
+        if (dropped === 0 || this.hasWork(i) || i.intent?.reason !== "wake" || i.brain) return;
+        waited = true;
+        Object.assign(i, NO_INTENT);
+      });
+      // Early (an alarm may fire early): it looks again.
+      if (dropped === 0) await this.deadlines.set("compact", Date.now() + COMPACT_RECHECK_MS);
+      else if (waited) {
+        await this.deadlines.clear("intent");
+        await this.brainWaitEnded(info);
+      }
+      return;
+    }
     // Only for a runner that can (its last hello said `compact`); `pump` checks again at send.
     // Not after an operator's stop either: nothing would run it, and it would hold up a `when: "idle"` restart.
     // Nor for an errored agent: its start would fail again, and tell its client of work it never asked for.
     if (info.ended || quietSinceStop(info) || agentState(info) === "errored" || !info.launch?.compaction?.idle || !info.runner_compact || info.current_turn || this.queue.hasQueued()) return;
+    // Armed before the turn is queued: lost in between, it fires on an idle agent and compacts it then.
+    await this.deadlines.set("compact", Date.now() + COMPACT_STALE_MS + 1000);
     await this.enqueueTurn({ kind: "compact", text: "" }, undefined, false, false);
   }
 

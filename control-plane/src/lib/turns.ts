@@ -121,8 +121,8 @@ export class TurnQueue {
   }
 
   /** Drop every queued compact turn (a stop, an idle restart: a compaction never waits for them); how many. */
-  dropQueuedCompact(): number {
-    return this.apply("drop", `status = '${TURN.queued}' AND json_extract(input, '$.kind') = 'compact'`);
+  dropQueuedCompact(createdBefore = Infinity): number {
+    return this.apply("drop", `status = '${TURN.queued}' AND json_extract(input, '$.kind') = 'compact' AND created_ms < ?`, createdBefore);
   }
 
   /** Drop one claimed turn that was never sent (`pump`); whether it was. */
@@ -222,8 +222,6 @@ export class TurnQueue {
     const row = this.sql.exec<{ input: string }>("SELECT input FROM turns WHERE turn = ?", turn).toArray()[0];
     if (!row || this.apply("recover", "turn = ?", turn) === 0) return false;
     const input = JSON.parse(row.input) as TurnInput & StoredFiles;
-    // A compaction cut short has nothing to continue: the session is as it was, and the next turn's end arms another.
-    if (input.kind === "compact") return false;
     this.insert(recoveryInput(input, notes), this.ord("MIN") - 1, null, turn, now);
     return true;
   }

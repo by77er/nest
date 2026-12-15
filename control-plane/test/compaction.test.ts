@@ -172,7 +172,7 @@ describe("idle compaction", () => {
     ws.close();
   });
 
-  it("is not armed without idle, or when the runner reports no context; a smaller turn later clears it", async () => {
+  it("is not armed without idle, or when the runner reports no context (nor cleared then); a smaller turn later clears it", async () => {
     const none = await setup({ window_tokens: 200_000 });
     const w1 = await runner(none);
     finish(w1, none, await userTurn(none.agent, w1, "x"), "user", 900_000);
@@ -186,7 +186,11 @@ describe("idle compaction", () => {
     await eventually("the turn to end", async () => (await turnKinds(s.agent)).at(-1) === "user:done");
     expect(await compactAt(s.agent)).toBeNull();
     finish(ws, s, await userTurn(s.agent, ws, "y"), "user", 30_000);
-    await eventually("compact to be armed", () => compactAt(s.agent));
+    const armed = await eventually("compact to be armed", () => compactAt(s.agent));
+    // A turn that made no model request reports no context: the context, and its deadline, are as they were.
+    finish(ws, s, await userTurn(s.agent, ws, "y2"), "user");
+    await eventually("the turn to end", async () => (await turnKinds(s.agent)).at(-1) === "user:done" && (await turnKinds(s.agent)).length === 3);
+    expect(await compactAt(s.agent)).toBe(armed);
     finish(ws, s, await userTurn(s.agent, ws, "z"), "user", 10_000);
     await eventually("compact to be cleared", async () => (await compactAt(s.agent)) === null);
     ws.close();
@@ -328,6 +332,50 @@ describe("a compaction never holds the agent up", () => {
     w2.close();
   });
 
+  it("a compaction still waiting for a brain 5 minutes on is dropped with its start, so no brain host stays wanted for it", async () => {
+    // No brain host: the start waits for capacity.
+    const cell = uniqueCell();
+    await adminJson("/v1/admin/secrets/claude_oauth_token", { method: "PUT", body: { value: "sk-ant-oat01-compact" } });
+    const agent = (await adminJson("/v1/agents", { body: { role: "captain", cell } }, 201)).agent as string;
+    await setLaunch(agent, { idle: IDLE });
+    const plant = (f: (info: any) => void) => runInDurableObject(agentStub(agent), (_i: AgentDO, st) => {
+      const info = JSON.parse(st.storage.sql.exec<{ value: string }>("SELECT value FROM kv WHERE key = 'info'").one().value);
+      f(info);
+      st.storage.sql.exec("UPDATE kv SET value = ? WHERE key = 'info'", JSON.stringify(info));
+    });
+    // As after its brain's idle exit: a runner that said `compact`, no start wanted.
+    await plant((info) => Object.assign(info, { runner_compact: true, intent: null }));
+    await runInDurableObject(agentStub(agent), (_i: AgentDO, st) => st.storage.sql.exec("INSERT OR REPLACE INTO deadlines (key, at) VALUES ('compact', 0)"));
+    await runDue(agentStub(agent));
+    expect(await turnKinds(agent)).toEqual(["compact:queued"]);
+    const info = (await agentStub(agent).info()) as any;
+    expect(info.intent?.reason).toBe("wake");
+    const at = await compactAt(agent);
+    expect(at).toBeGreaterThan(Date.now() + 4 * 60_000);
+
+    // Due early: not stale yet, it looks again.
+    await fire(agent);
+    expect(await turnKinds(agent)).toEqual(["compact:queued"]);
+    expect(await compactAt(agent)).not.toBeNull();
+
+    // Stale: dropped, and the start that was only for it goes too.
+    await runInDurableObject(agentStub(agent), (_i: AgentDO, st) => st.storage.sql.exec("UPDATE turns SET created_ms = created_ms - 600000"));
+    await fire(agent);
+    expect(await turnKinds(agent)).toEqual(["compact:dropped"]);
+    expect(((await agentStub(agent).info()) as any).intent).toBeNull();
+    expect(await runInDurableObject(agentStub(agent), (_i: AgentDO, st) =>
+      st.storage.sql.exec("SELECT 1 FROM deadlines WHERE key IN ('intent', 'compact')").toArray().length)).toBe(0);
+
+    // An operator's start (not a wake) stands though its compaction goes.
+    await plant((info) => Object.assign(info, { intent: { reason: "operator" } }));
+    await queueCompact(agent);
+    await runInDurableObject(agentStub(agent), (_i: AgentDO, st) => st.storage.sql.exec("UPDATE turns SET created_ms = created_ms - 600000 WHERE status = 'queued'"));
+    await runInDurableObject(agentStub(agent), (_i: AgentDO, st) => st.storage.sql.exec("INSERT OR REPLACE INTO deadlines (key, at) VALUES ('compact', 0)"));
+    await runDue(agentStub(agent));
+    expect(await turnKinds(agent)).toEqual(["compact:dropped", "compact:dropped"]);
+    expect(((await agentStub(agent).info()) as any).intent?.reason).toBe("operator");
+  });
+
   it("an errored agent is not compacted", async () => {
     const s = await setup({ idle: IDLE });
     await runInDurableObject(agentStub(s.agent), (_i: AgentDO, st) => {
@@ -359,7 +407,8 @@ describe("a compaction never holds the agent up", () => {
     ws.close();
   });
 
-  it("a brain started only to compact wakes no sandbox, nor does its hands resolve; a real turn then does", async () => {
+  /** A worker with hands whose brain exited idle, its sandbox's `wake` recorded and its sandbox as if suspended and unplaced. */
+  async function handsAgent(f: (a: { host: Awaited<ReturnType<typeof connectHost>>; agent: string; woken: string[] }) => Promise<void>) {
     const cell = uniqueCell();
     await adminJson("/v1/admin/secrets/claude_oauth_token", { method: "PUT", body: { value: "sk-ant-oat01-compact" } });
     const sbxHost = await connectHost(cell);
@@ -369,8 +418,7 @@ describe("a compaction never holds the agent up", () => {
     const agent = (await adminJson("/v1/agents", { body: { role: "worker", sandbox: sbx.sandbox, cell } }, 201)).agent as string;
     const [start] = await nextCommands(host.ws, isStartOf(agent));
     await setLaunch(agent, { idle: IDLE });
-    const s = { host, agent, start };
-    const ws = await runner(s as any);
+    const ws = await runner({ host, agent, start } as any);
     // The brain exits idle: nothing runs.
     ws.close();
     const seq = sendEvents(host.ws, [{ ts_ms: Date.now(), type: "agent_exited", agent, reason: "idle", epoch: start.epoch }]);
@@ -389,16 +437,36 @@ describe("a compaction never holds the agent up", () => {
       return { ...(await info.apply(this, a)), host: null, placing: null, state: "suspended" };
     };
     try {
+      await f({ host, agent, woken });
+    } finally {
+      (SandboxDO.prototype as any).wake = wake;
+      (SandboxDO.prototype as any).info = info;
+    }
+  }
+
+  it("a brain started only to compact wakes no sandbox, nor does its hands resolve; a real turn then does", async () => {
+    await handsAgent(async ({ host, agent, woken }) => {
       await queueCompact(agent);
       await nextCommands(host.ws, isStartOf(agent));
       await runInDurableObject(agentStub(agent), (i: AgentDO) => (i as any).resolveHands("req_compact"));
       expect(woken).toEqual([]);
       await adminJson(`/v1/agents/${agent}/turns`, { body: { text: "real work" } }, 201);
       await eventually("the sandbox to be woken for it", () => woken.length > 0);
-    } finally {
-      (SandboxDO.prototype as any).wake = wake;
-      (SandboxDO.prototype as any).info = info;
-    }
+    });
+  });
+
+  it("a message sent while a compaction runs wakes the sandbox for the turn it becomes", async () => {
+    await handsAgent(async ({ host, agent, woken }) => {
+      await queueCompact(agent);
+      const [start] = await nextCommands(host.ws, isStartOf(agent));
+      const ws = await runner({ host, agent, start } as any);
+      expect((await ws.next("run_turn")).input.kind).toBe("compact");
+      expect(woken).toEqual([]);
+      await adminJson(`/v1/agents/${agent}/inbox`, { body: { text: "check the build" } }, 201);
+      await ws.next("inbox");
+      await eventually("the sandbox to be woken for it", () => woken.length > 0);
+      ws.close();
+    });
   });
 });
 
