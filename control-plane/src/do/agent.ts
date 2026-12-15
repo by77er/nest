@@ -3029,8 +3029,8 @@ export class AgentDO extends DurableObject<Env> {
       let waited = false;
       info = this.update((i) => {
         dropped = this.queue.dropQueuedCompact(Date.now() - COMPACT_STALE_MS);
-        // Only a start that was for work (`wake`): an operator's, a restart's or a drain's stands.
-        if (dropped === 0 || this.hasWork(i) || i.intent?.reason !== "wake" || i.brain) return;
+        // Only a start that was for work (`wake`, or its `retry`): an operator's, a restart's or a drain's stands.
+        if (dropped === 0 || this.hasWork(i) || (i.intent?.reason !== "wake" && i.intent?.reason !== "retry") || i.brain) return;
         waited = true;
         Object.assign(i, NO_INTENT);
       });
@@ -4342,6 +4342,8 @@ export class AgentDO extends DurableObject<Env> {
       // Files whose retention a rolled-back release dropped (no handler for `files`).
       const filesDue = this.files.nextDue();
       if (filesDue !== null && !this.deadlines.has("files")) await this.deadlines.set("files", filesDue);
+      // A queued compaction's give-up a rolled-back release dropped (no handler for `compact_wait`): it only drops a stale one.
+      if (!this.deadlines.has("compact_wait") && this.queue.queuedKinds().includes("compact")) await this.deadlines.set("compact_wait", Date.now());
     }
     await this.deadlines.runDue(Date.now(), async (key) => {
       if (key.startsWith(ASK_DEADLINE)) return this.askWindowLapsed(key.slice(ASK_DEADLINE.length));

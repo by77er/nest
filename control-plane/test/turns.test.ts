@@ -195,10 +195,14 @@ describe("TurnQueue holds every write to the step", () => {
     });
   });
 
-  it("kindOf names a stored turn's input kind", async () => {
+  it("a compact turn recovered is interrupted, never redone; kindOf names a stored turn's input kind", async () => {
     await withQueue((q) => {
       q.enqueue({ kind: "compact", text: "" });
-      expect(q.kindOf(q.claimNext()!.turn)).toBe("compact");
+      const c = q.claimNext()!.turn;
+      expect(q.kindOf(c)).toBe("compact");
+      expect(q.recover(c, ["Restarted."])).toBe(false);
+      expect(q.list().map((t) => [t.input.kind, t.status])).toEqual([["compact", "interrupted"]]);
+      expect(q.hasQueued()).toBe(false);
       expect(q.kindOf("trn_none")).toBeUndefined();
     });
   });

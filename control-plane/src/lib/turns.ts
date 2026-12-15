@@ -222,6 +222,8 @@ export class TurnQueue {
     const row = this.sql.exec<{ input: string }>("SELECT input FROM turns WHERE turn = ?", turn).toArray()[0];
     if (!row || this.apply("recover", "turn = ?", turn) === 0) return false;
     const input = JSON.parse(row.input) as TurnInput & StoredFiles;
+    // A compaction cut short has nothing to continue (AgentDO completes one instead): never redone.
+    if (input.kind === "compact") return false;
     this.insert(recoveryInput(input, notes), this.ord("MIN") - 1, null, turn, now);
     return true;
   }

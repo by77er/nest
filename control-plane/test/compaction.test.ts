@@ -399,13 +399,24 @@ describe("a compaction never holds the agent up", () => {
       st.storage.sql.exec("SELECT 1 FROM deadlines WHERE key IN ('intent', 'compact', 'compact_wait')").toArray().length)).toBe(0);
     expect(await waiters(cell)).not.toContain(agent);
 
+    // Work queued behind it keeps its start: only the compaction goes.
+    await plant((info) => Object.assign(info, { intent: { reason: "wake" } }));
+    await queueCompact(agent);
+    await runInDurableObject(agentStub(agent), (_i: AgentDO, st) => st.storage.sql.exec("UPDATE turns SET created_ms = created_ms - 600000 WHERE status = 'queued'"));
+    await adminJson(`/v1/agents/${agent}/turns`, { body: { text: "real work" } }, 201);
+    await runInDurableObject(agentStub(agent), (_i: AgentDO, st) => st.storage.sql.exec("INSERT OR REPLACE INTO deadlines (key, at) VALUES ('compact_wait', 0)"));
+    await runDue(agentStub(agent));
+    expect(await turnKinds(agent)).toEqual(["compact:dropped", "compact:dropped", "user:queued"]);
+    expect(((await agentStub(agent).info()) as any).intent).not.toBeNull();
+    await runInDurableObject(agentStub(agent), (_i: AgentDO, st) => st.storage.sql.exec("UPDATE turns SET status = 'dropped' WHERE status = 'queued'"));
+
     // An operator's start (not a wake) stands though its compaction goes.
     await plant((info) => Object.assign(info, { intent: { reason: "operator" } }));
     await queueCompact(agent);
     await runInDurableObject(agentStub(agent), (_i: AgentDO, st) => st.storage.sql.exec("UPDATE turns SET created_ms = created_ms - 600000 WHERE status = 'queued'"));
     await runInDurableObject(agentStub(agent), (_i: AgentDO, st) => st.storage.sql.exec("INSERT OR REPLACE INTO deadlines (key, at) VALUES ('compact_wait', 0)"));
     await runDue(agentStub(agent));
-    expect(await turnKinds(agent)).toEqual(["compact:dropped", "compact:dropped"]);
+    expect(await turnKinds(agent)).toEqual(["compact:dropped", "compact:dropped", "user:dropped", "compact:dropped"]);
     expect(((await agentStub(agent).info()) as any).intent?.reason).toBe("operator");
   });
 
