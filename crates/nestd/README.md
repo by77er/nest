@@ -110,7 +110,7 @@ Development without a control plane: `"enrollment": {"type": "static", "host": "
 
 - **The extent diff** (M3 in [disk](../../docs/sandbox/state/disk/); M2's reflink cut and M3′'s shadow cut are built). The ublk lazy disk is for restores only, later.
 - **UFFD memory restore.** Restores from `checkpoint` generations cold-boot from the disk.
-- **S3 Inventory** for the GC sweep (it lists object versions), and generation retention (every generation is a GC root).
+- **S3 Inventory** for the GC sweep (it lists object versions). Generation retention is built in the control plane ([retention](../../docs/sandbox/state/#retention)), not nestd.
 - **Gateway features** beyond hands (`docs/sandbox/gateway/`): `port_expose` is recorded only; nothing on the host uses ingress port 10000 yet: no terminal attach, no `nest port-forward`.
 - **Live forks.** They're disk-only.
 - **Firecracker** runs on EC2 sandbox hosts with nested virtualization and is verified there end to end ([driver](../../docs/sandbox/drivers/firecracker/)); this dev environment has no `/dev/kvm`, so locally the driver is unit-tested only.
