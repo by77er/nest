@@ -7,13 +7,19 @@
 //! while the turn's last `Stop` hook blocked (a continuation is owed; Claude Code 2.1.316 emits no
 //! `result` before it) and the turn isn't being interrupted; an error `result` always ends it. A
 //! `result` with no turn running is ignored.
+//!
+//! A `compact` turn (docs/agents/compaction/) runs in a process of its own, the only kind started
+//! with slash commands on: its one message is `/compact`, and the process is closed as soon as the
+//! turn ends. Any other turn runs only in a process with them off, so no turn's text is ever read as
+//! a command or skill. A turn that needs the other kind of process waits for this one to exit, as
+//! a turn arriving during an idle close does, and runs in the `--resume`d one.
 
 use std::time::Duration;
 
 use nest_protocol::control::TurnInput;
 use nest_protocol::host::claude::ResultMessage;
 use nest_protocol::host::runner::{ExitReason, StopMode};
-use nest_protocol::model::{AgentEventBody, AgentState, ErrorBody, TurnId};
+use nest_protocol::model::{AgentEventBody, AgentState, ErrorBody, TurnId, TurnInputKind};
 use tokio::time::Instant;
 
 use crate::stream;
@@ -26,6 +32,9 @@ pub enum Input {
     /// The `Stop` hook answered: `blocked` means the turn goes on with inbox messages.
     StopHook { blocked: bool },
     Result(ResultMessage),
+    /// Tokens now in the context: the last main-loop request's input and output, or what a
+    /// compaction left.
+    Context(u64),
     /// `system/init` said whether the stream-json interrupt is supported.
     InterruptSupported(bool),
     Stop(StopMode),
@@ -54,8 +63,9 @@ pub enum Effect {
     KillGroup,
     CancelHands,
     Emit { body: AgentEventBody, turn: Option<TurnId> },
-    /// Start Claude Code again on the same session; answer with [`Input::Respawned`].
-    Respawn,
+    /// Start Claude Code again on the same session, with slash commands on only for a compact
+    /// turn's process (`commands`); answer with [`Input::Respawned`].
+    Respawn { commands: bool },
     /// Report the exit and stop.
     Exit(ExitReason),
 }
@@ -81,6 +91,10 @@ enum InterruptStage {
     Signalled(Option<Instant>),
 }
 
+/// A compact turn still running this long after `/compact` was written is interrupted (as an operator's
+/// interrupt would be): nothing else bounds it, and while it runs AgentDO sends no other turn.
+pub const COMPACT_LIMIT: Duration = Duration::from_secs(600);
+
 /// The deadline `grace` after `now`, or none for a grace too long to represent (it never comes):
 /// `Instant + Duration` panics on overflow, which would kill the actor.
 fn after(now: Instant, grace: Duration) -> Option<Instant> {
@@ -93,6 +107,7 @@ struct Turn {
     /// The last `Stop` hook of this turn answered `block`: a continuation is owed.
     stop_blocked: bool,
     interrupt: Option<InterruptStage>,
+    context_tokens: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -115,13 +130,22 @@ pub struct Brain {
     exit_at: Option<Instant>,
     ending: Ending,
     interrupt_supported: bool,
+    /// This process was started with slash commands on: it runs one compact turn, then exits.
+    commands: bool,
+    /// The compact turn running is interrupted at this time ([`COMPACT_LIMIT`]).
+    compact_by: Option<Instant>,
+}
+
+/// Whether `input` runs in a process with slash commands on.
+fn needs_commands(input: &TurnInput) -> bool {
+    input.kind == TurnInputKind::Compact
 }
 
 impl Brain {
     /// A brain just spawned: the idle clock runs from the start, so a brain that never gets a
     /// turn still exits and its host can retire.
     pub fn new(timers: Timers, now: Instant) -> Self {
-        Brain { timers, turn: None, idle_at: after(now, timers.idle_grace), exit_at: None, ending: Ending::Running, interrupt_supported: false }
+        Brain { timers, turn: None, idle_at: after(now, timers.idle_grace), exit_at: None, ending: Ending::Running, interrupt_supported: false, commands: false, compact_by: None }
     }
 
     /// The turn running now.
@@ -130,21 +154,22 @@ impl Brain {
     }
 
     /// Whether the inbox mirror may hand messages to the model now: a turn runs and is not being
-    /// interrupted or ended.
+    /// interrupted or ended, in a process with slash commands off (nothing but `/compact` ever reaches
+    /// one with them on; a message waits for the next turn).
     pub fn takes_inbox(&self) -> bool {
-        matches!(self.ending, Ending::Running) && self.turn.as_ref().is_some_and(|t| t.interrupt.is_none())
+        !self.commands && matches!(self.ending, Ending::Running) && self.turn.as_ref().is_some_and(|t| t.interrupt.is_none())
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
         let interrupt = self.turn.as_ref().and_then(|t| t.interrupt).and_then(|s| match s {
             InterruptStage::Requested(at) | InterruptStage::Signalled(at) => at,
         });
-        [interrupt, self.idle_at, self.exit_at].into_iter().flatten().min()
+        [interrupt, self.idle_at, self.exit_at, self.compact_by].into_iter().flatten().min()
     }
 
     pub fn step(&mut self, input: Input, now: Instant) -> Vec<Effect> {
         match input {
-            Input::RunTurn { turn, input } => self.run_turn(turn, input),
+            Input::RunTurn { turn, input } => self.run_turn(turn, input, now),
             Input::Interrupt { turn } => self.interrupt(turn, now),
             Input::StopHook { blocked } => {
                 if let Some(t) = &mut self.turn {
@@ -153,6 +178,12 @@ impl Brain {
                 vec![]
             }
             Input::Result(r) => self.result(&r, now),
+            Input::Context(n) => {
+                if let Some(t) = &mut self.turn {
+                    t.context_tokens = Some(n);
+                }
+                vec![]
+            }
             Input::InterruptSupported(s) => {
                 self.interrupt_supported = s;
                 vec![]
@@ -175,7 +206,7 @@ impl Brain {
         }
     }
 
-    fn run_turn(&mut self, turn: TurnId, input: TurnInput) -> Vec<Effect> {
+    fn run_turn(&mut self, turn: TurnId, input: TurnInput, now: Instant) -> Vec<Effect> {
         match &mut self.ending {
             Ending::IdleClose { stash } | Ending::Respawning { stash } => {
                 stash.push((turn, input));
@@ -193,12 +224,27 @@ impl Brain {
             let message = format!("turn {} arrived while {} runs; not written", turn.0, current.id.0);
             return vec![error(turn, "turn_overlap", message, false)];
         }
-        self.turn = Some(Turn { id: turn.clone(), stop_blocked: false, interrupt: None });
+        if needs_commands(&input) != self.commands {
+            // The other kind of process: this one ends first (nothing runs in it), and the turn runs
+            // in the one started after it.
+            self.ending = Ending::IdleClose { stash: vec![(turn, input)] };
+            self.idle_at = None;
+            self.exit_by(now);
+            return vec![Effect::CloseStdin];
+        }
+        self.turn = Some(Turn { id: turn.clone(), stop_blocked: false, interrupt: None, context_tokens: None });
         self.idle_at = None;
+        let text = if self.commands { "/compact".to_string() } else { input.text };
+        if self.commands {
+            self.compact_by = after(now, COMPACT_LIMIT);
+        }
+        // Reported as `user` this release: the previous Worker's AgentDO reads `input_kind` as a closed enum,
+        // so after a rollback `compact` would stall the channel. The next release reports `compact`.
+        let input_kind = if input.kind == TurnInputKind::Compact { TurnInputKind::User } else { input.kind };
         vec![
-            Effect::Emit { body: AgentEventBody::TurnStarted { input_kind: input.kind }, turn: Some(turn.clone()) },
+            Effect::Emit { body: AgentEventBody::TurnStarted { input_kind }, turn: Some(turn.clone()) },
             Effect::Emit { body: AgentEventBody::StateChanged { state: AgentState::Working, detail: None }, turn: Some(turn.clone()) },
-            Effect::WriteTurn { turn, text: input.text },
+            Effect::WriteTurn { turn, text },
         ]
     }
 
@@ -224,7 +270,8 @@ impl Brain {
         if t.stop_blocked && !r.is_error && t.interrupt.is_none() {
             return vec![];
         }
-        let turn = self.turn.take().map(|t| t.id);
+        let (turn, context_tokens) = self.turn.take().map(|t| (Some(t.id), t.context_tokens)).unwrap_or_default();
+        self.compact_by = None;
         self.idle_at = after(now, self.timers.idle_grace);
         // Ending (stopped, or killed with its final result still being read) while this turn ran:
         // stdin is closed, and now nothing runs.
@@ -233,10 +280,18 @@ impl Brain {
         }
         let usage = stream::usage_from(&r.usage, Some(r.total_cost_usd));
         let stop_reason = r.stop_reason.clone().unwrap_or_else(|| r.subtype.clone());
-        vec![
-            Effect::Emit { body: AgentEventBody::TurnCompleted { stop_reason, usage: Some(usage) }, turn: turn.clone() },
+        let mut fx = vec![
+            Effect::Emit { body: AgentEventBody::TurnCompleted { stop_reason, usage: Some(usage), context_tokens }, turn: turn.clone() },
             Effect::Emit { body: AgentEventBody::StateChanged { state: AgentState::Idle, detail: None }, turn },
-        ]
+        ];
+        // A compact turn's process runs nothing else: it closes now.
+        if self.commands && matches!(self.ending, Ending::Running) {
+            self.ending = Ending::IdleClose { stash: Vec::new() };
+            self.idle_at = None;
+            self.exit_by(now);
+            fx.push(Effect::CloseStdin);
+        }
+        fx
     }
 
     /// stdin is being closed: the process must exit within the exit grace (an earlier deadline
@@ -253,6 +308,12 @@ impl Brain {
         if self.exit_at.is_some_and(|at| at <= now) {
             self.exit_at = None;
             return vec![Effect::AbortStdin, Effect::CancelHands, Effect::KillGroup];
+        }
+        if self.compact_by.is_some_and(|at| at <= now) {
+            self.compact_by = None;
+            if self.turn.as_ref().is_some_and(|t| t.interrupt.is_none()) {
+                return self.interrupt(None, now);
+            }
         }
         let grace = self.timers.interrupt_grace;
         if let Some(t) = &mut self.turn {
@@ -304,10 +365,11 @@ impl Brain {
             return fx;
         }
         if let Ending::IdleClose { stash } = &mut self.ending
-            && !stash.is_empty()
+            && let Some((_, first)) = stash.first()
         {
+            let commands = needs_commands(first);
             self.ending = Ending::Respawning { stash: std::mem::take(stash) };
-            return vec![Effect::Respawn];
+            return vec![Effect::Respawn { commands }];
         }
         self.finish()
     }
@@ -321,8 +383,9 @@ impl Brain {
             fx.extend(self.finish());
             return fx;
         }
-        *self = Brain { interrupt_supported: self.interrupt_supported, ..Brain::new(self.timers, now) };
-        stash.into_iter().flat_map(|(turn, input)| self.run_turn(turn, input)).collect()
+        let commands = stash.first().is_some_and(|(_, i)| needs_commands(i));
+        *self = Brain { interrupt_supported: self.interrupt_supported, commands, ..Brain::new(self.timers, now) };
+        stash.into_iter().flat_map(|(turn, input)| self.run_turn(turn, input, now)).collect()
     }
 
     /// The exit's reason: a requested one, else idleness, else a crash.
@@ -493,7 +556,7 @@ mod tests {
         let (mut b, now) = brain();
         b.step(Input::Tick, now + GRACE);
         assert_eq!(b.step(run("t1"), now), [], "stashed");
-        assert_eq!(b.step(Input::Exited { killed: None }, now), [Effect::Respawn]);
+        assert_eq!(b.step(Input::Exited { killed: None }, now), [Effect::Respawn { commands: false }]);
         assert_eq!(shape(&b.step(Input::Respawned { ok: true }, now)), ["turn_started t1", "working t1", "write t1"]);
         // A failed resume reports the stashed turn and exits.
         let (mut b, now) = brain();
@@ -604,7 +667,7 @@ mod tests {
         assert!(kills_the_group(&b.step(Input::Tick, now + GRACE + EXIT)));
         assert_eq!(b.next_deadline(), None, "killed once");
         assert_eq!(b.step(Input::Tick, now + GRACE + EXIT * 2), []);
-        assert_eq!(b.step(Input::Exited { killed: None }, now + GRACE + EXIT), [Effect::Respawn], "the stashed turn still runs");
+        assert_eq!(b.step(Input::Exited { killed: None }, now + GRACE + EXIT), [Effect::Respawn { commands: false }], "the stashed turn still runs");
     }
 
     /// A graceful stop lets a running turn finish (its contract): no deadline until the turn's
@@ -655,7 +718,7 @@ mod tests {
         let (mut b, now) = brain();
         b.step(Input::Tick, now + GRACE);
         b.step(run("t1"), now + GRACE);
-        assert_eq!(b.step(Input::Exited { killed: None }, now + GRACE + Duration::from_secs(1)), [Effect::Respawn]);
+        assert_eq!(b.step(Input::Exited { killed: None }, now + GRACE + Duration::from_secs(1)), [Effect::Respawn { commands: false }]);
         assert_eq!(b.next_deadline(), None, "nothing is due while it respawns");
         assert_eq!(b.step(Input::Tick, now + GRACE + EXIT), [], "the old deadline kills nothing");
     }
@@ -667,5 +730,95 @@ mod tests {
         b.step(Input::Tick, now + GRACE);
         b.step(Input::Stop(StopMode::Graceful), now + GRACE + Duration::from_secs(10));
         assert_eq!(b.next_deadline(), Some(now + GRACE + EXIT), "the earlier deadline stays");
+    }
+    fn compact(id: &str) -> Input {
+        Input::RunTurn { turn: TurnId(id.into()), input: TurnInput { kind: TurnInputKind::Compact, text: "ignored".into(), files: vec![] } }
+    }
+
+    /// A compact turn never runs in a process with slash commands off: that one ends, and the turn
+    /// runs alone in a `--resume`d one with them on, which closes as soon as it ends.
+    #[test]
+    fn a_compact_turn_runs_alone_in_a_process_with_commands_on() {
+        let (mut b, now) = brain();
+        assert_eq!(b.step(compact("c1"), now), [Effect::CloseStdin], "nothing is written to this process");
+        assert_eq!(b.next_deadline(), Some(now + EXIT));
+        assert_eq!(b.step(Input::Exited { killed: None }, now), [Effect::Respawn { commands: true }]);
+        match &b.step(Input::Respawned { ok: true }, now)[..] {
+            [Effect::Emit { body: AgentEventBody::TurnStarted { input_kind }, .. }, _, Effect::WriteTurn { turn, text }] => {
+                assert_eq!((turn.0.as_str(), text.as_str()), ("c1", "/compact"));
+                // A previous Worker (after a rollback) can't read `compact` here: `user` until the next release.
+                assert_eq!(*input_kind, TurnInputKind::User);
+            }
+            fx => panic!("{fx:?}"),
+        }
+        b.step(Input::Context(1_074), now);
+        let fx = b.step(result(false), now);
+        assert_eq!(shape(&fx), ["turn_completed c1", "idle c1", "CloseStdin"]);
+        match &fx[0] {
+            Effect::Emit { body: AgentEventBody::TurnCompleted { context_tokens, .. }, .. } => assert_eq!(*context_tokens, Some(1_074)),
+            e => panic!("{e:?}"),
+        }
+        assert_eq!(shape(&b.step(Input::Exited { killed: None }, now)), ["exit idle"]);
+    }
+
+    /// A compact turn that runs past its limit is interrupted, and the inbox mirror never hands a
+    /// message to its process.
+    #[test]
+    fn a_compact_turn_past_its_limit_is_interrupted_and_takes_no_inbox() {
+        let (mut b, now) = brain();
+        b.step(compact("c1"), now);
+        b.step(Input::Exited { killed: None }, now);
+        b.step(Input::Respawned { ok: true }, now);
+        assert!(!b.takes_inbox(), "no message reaches a process with slash commands on");
+        assert_eq!(b.next_deadline(), Some(now + COMPACT_LIMIT));
+        assert_eq!(b.step(Input::Tick, now + COMPACT_LIMIT - Duration::from_millis(1)), []);
+        assert_eq!(b.step(Input::Tick, now + COMPACT_LIMIT), [Effect::Sigint, Effect::CancelHands]);
+        // Its result ends it as any interrupted turn's does, and the process closes.
+        assert_eq!(shape(&b.step(result(false), now + COMPACT_LIMIT)), ["turn_completed c1", "idle c1", "CloseStdin"]);
+        // A turn in an ordinary process takes the inbox.
+        let (mut o, now) = brain();
+        o.step(run("t1"), now);
+        assert!(o.takes_inbox());
+    }
+
+    /// A turn that arrives while the compact turn's process closes runs in one with commands off.
+    #[test]
+    fn a_turn_after_a_compact_turn_runs_with_commands_off() {
+        let (mut b, now) = brain();
+        b.step(compact("c1"), now);
+        b.step(Input::Exited { killed: None }, now);
+        b.step(Input::Respawned { ok: true }, now);
+        b.step(result(false), now);
+        assert_eq!(b.step(run("t2"), now), [], "stashed until the compact process exits");
+        assert_eq!(b.step(Input::Exited { killed: None }, now), [Effect::Respawn { commands: false }]);
+        match &b.step(Input::Respawned { ok: true }, now)[..] {
+            [_, _, Effect::WriteTurn { text, .. }] => assert_eq!(text, "go t2"),
+            fx => panic!("{fx:?}"),
+        }
+        // And this process closes only when idle, as any other.
+        assert_eq!(shape(&b.step(result(false), now)), ["turn_completed t2", "idle t2"]);
+    }
+
+    /// A stop while a compact turn waits for its process drops it (AgentDO keeps it queued).
+    #[test]
+    fn a_stop_drops_a_compact_turn_waiting_for_its_process() {
+        let (mut b, now) = brain();
+        b.step(compact("c1"), now);
+        assert_eq!(shape(&b.step(Input::Stop(StopMode::Graceful), now)), ["error agent_stopping c1", "CloseStdin"]);
+        assert_eq!(shape(&b.step(Input::Exited { killed: None }, now)), ["exit stopped"]);
+    }
+
+    /// A turn reports the context it left: the last count before its result.
+    #[test]
+    fn a_turn_reports_its_context() {
+        let (mut b, now) = brain();
+        b.step(Input::Context(5), now);
+        b.step(run("t1"), now);
+        b.step(Input::Context(90_000), now);
+        b.step(Input::Context(12_000), now);
+        match &b.step(result(false), now)[0] {
+            Effect::Emit { body: AgentEventBody::TurnCompleted { context_tokens, .. }, .. } => assert_eq!(*context_tokens, Some(12_000)),
+            e => panic!("{e:?}"),
+        }
     }
 }

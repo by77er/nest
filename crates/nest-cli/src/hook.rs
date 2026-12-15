@@ -4,7 +4,8 @@
 //!   appended to `NEST_HOOK_SPOOL`.
 //! - `--sync` (decisions): one `HookDecisionRequest` frame on `NEST_HOOK_SOCK`, print the
 //!   response's `output`. If the runner is unreachable or slow (8 s), print the spec'd fallback
-//!   (deny for `PreToolUse`/`PermissionRequest`, nothing for `SessionStart`/`Stop`).
+//!   (deny for `PreToolUse`/`PermissionRequest`, nothing for the others). A response's `text`
+//!   (a `PreCompact`'s instructions) is printed as it is, instead of the JSON output.
 //!   `--event <name>` (the managed settings pass it) names the hook's event, so input that isn't
 //!   JSON serde can read (a lone surrogate, nesting past its depth limit) still gets that event's
 //!   fallback, a deny where one is due, rather than no decision at all.
@@ -33,10 +34,17 @@ pub fn main(args: &[String]) -> i32 {
             (Ok(input), event_arg) => {
                 let sock = std::env::var(env::HOOK_SOCK).unwrap_or_else(|_| paths::HOOK_SOCK.into());
                 let event = event_arg.unwrap_or_else(|| input.get("hook_event_name").and_then(Value::as_str).unwrap_or_default().to_string());
-                decide(&sock, agent, input, SYNC_TIMEOUT).unwrap_or_else(|e| {
-                    eprintln!("nest hook: runner unavailable ({e}); using fallback for {event}");
-                    hook::fallback_output(&event).unwrap_or_default()
-                })
+                match decide(&sock, agent, input, SYNC_TIMEOUT) {
+                    Ok(HookDecisionResponse { text: Some(text), .. }) => {
+                        let _ = std::io::stdout().lock().write_all(text.as_bytes());
+                        return 0;
+                    }
+                    Ok(r) => r.output,
+                    Err(e) => {
+                        eprintln!("nest hook: runner unavailable ({e}); using fallback for {event}");
+                        hook::fallback_output(&event).unwrap_or_default()
+                    }
+                }
             }
             (Err(e), event) => unreadable(event.as_deref(), &e),
         };
@@ -64,13 +72,13 @@ pub fn unreadable(event: Option<&str>, e: &serde_json::Error) -> HookOutput {
     hook::fallback_output(event).unwrap_or_default()
 }
 
-fn decide(sock: &str, agent: AgentId, input: Value, timeout: Duration) -> std::io::Result<HookOutput> {
+fn decide(sock: &str, agent: AgentId, input: Value, timeout: Duration) -> std::io::Result<HookDecisionResponse> {
     let mut s = UnixStream::connect(sock)?;
     s.set_write_timeout(Some(Duration::from_secs(2)))?;
     s.set_read_timeout(Some(timeout))?;
     frame::write(&mut s, &HookDecisionRequest { v: 1, agent, input })?;
     match frame::read::<_, HookDecisionResponse>(&mut s)? {
-        Some(r) => Ok(r.output),
+        Some(r) => Ok(r),
         None => Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "runner closed without answering")),
     }
 }

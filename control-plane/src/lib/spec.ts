@@ -4,7 +4,7 @@
 // against them gives the agent's stored spec. Everything here is pure and synchronous: the catalog
 // is passed in, nothing is awaited, and errors are returned, not thrown.
 import { z } from "zod";
-import { Credential, LaunchConfig, setupTokenSecret, ToolRule } from "../protocol/control";
+import { type Compaction, Credential, LaunchConfig, LaunchInput, setupTokenSecret, ToolRule } from "../protocol/control";
 import { capabilityNameClash, checkMcpUrl, grantOf, type McpGrant, McpSource } from "./mcp";
 import { isClientMcpAuth } from "./mcp-auth";
 import { ClientInjections, type HeldInjection, holdInjections, narrowInjections } from "./client-secrets";
@@ -122,7 +122,7 @@ export const Template = z.object({
 });
 export type Template = z.output<typeof Template>;
 /** A template as a route takes it: {@link Template}, and the removed fields only when they grant nothing (dropped). */
-export const TemplateInput = Template.extend(RemovedRepoFields).transform((t): Template => withoutRemovedRepoFields(t));
+export const TemplateInput = Template.extend({ ...RemovedRepoFields, launch: LaunchInput }).transform((t): Template => withoutRemovedRepoFields(t));
 
 /**
  * What the operator may change at spawn (the admin API only; it holds the root): replace the launch
@@ -624,12 +624,41 @@ export const LAUNCH_ARG = /^[A-Za-z0-9][A-Za-z0-9._:@/\[\]-]{0,99}$/;
  * A stored one is still read as it is (a listing, a capability write over it): it only can't spawn or
  * start until it's written again.
  */
-export function launchProblem(launch: { model?: string; effort?: string } | undefined): string | null {
+export function launchProblem(launch: { model?: string; effort?: string; compaction?: Compaction } | undefined): string | null {
   for (const k of ["model", "effort"] as const) {
     const v = launch?.[k];
     if (v !== undefined && !LAUNCH_ARG.test(v)) return `launch.${k} is letters, digits and . _ : @ / [ ] - (at most 100), starting with a letter or digit`;
   }
-  return null;
+  return compactionProblem(launch?.compaction);
+}
+
+/**
+ * A launch's compaction bounds (docs/agents/compaction/). The window is Claude Code's own range for
+ * `autoCompactWindow` (it caps it at the model's window); instructions stay well under the 10,000
+ * characters Claude Code keeps of a `PreCompact` hook's output; an idle compaction comes while the
+ * one-hour prompt cache is still warm.
+ */
+export const COMPACTION = {
+  window_tokens: { min: 100_000, max: 1_000_000 },
+  instructions_max: 4_000,
+  after_s: { min: 60, max: 3_540, default: 3_300 },
+  min_tokens: { min: 10_000, max: 1_000_000, default: 50_000 },
+} as const;
+
+/** Why a launch's `compaction` can't be used, or null (part of `launchProblem`). */
+export function compactionProblem(c: Compaction | undefined): string | null {
+  if (!c) return null;
+  const range = (v: number | undefined, r: { min: number; max: number }, name: string) =>
+    v !== undefined && (v < r.min || v > r.max) ? `launch.compaction.${name} is ${r.min} to ${r.max}` : null;
+  if (c.instructions !== undefined && c.instructions.length > COMPACTION.instructions_max) {
+    return `launch.compaction.instructions is at most ${COMPACTION.instructions_max} characters`;
+  }
+  // Claude Code reads hook stdout that starts with `{` and ends with `}` as JSON output, not as instructions.
+  const t = c.instructions?.trim() ?? "";
+  if (t.startsWith("{") && t.endsWith("}")) return "launch.compaction.instructions can't be a JSON object (Claude Code would read it as hook output)";
+  return range(c.window_tokens, COMPACTION.window_tokens, "window_tokens")
+    ?? range(c.idle?.after_s, COMPACTION.after_s, "idle.after_s")
+    ?? range(c.idle?.min_tokens, COMPACTION.min_tokens, "idle.min_tokens");
 }
 
 /**
@@ -640,16 +669,20 @@ export function launchProblem(launch: { model?: string; effort?: string } | unde
 export interface LaunchChange {
   model?: string | null;
   effort?: string | null;
+  /** Replaces the whole `compaction` (null clears it: Claude Code's defaults, no idle compaction). */
+  compaction?: Compaction | null;
 }
 
 /** The launch `cur` with `change` applied (`LaunchChange`). Pure. */
-export function changedLaunch<L extends { model?: string; effort?: string }>(cur: L, change: LaunchChange): L {
+export function changedLaunch<L extends { model?: string; effort?: string; compaction?: Compaction }>(cur: L, change: LaunchChange): L {
   const next = { ...cur };
   for (const k of ["model", "effort"] as const) {
     const v = change[k];
     if (v === null) delete next[k];
     else if (v !== undefined) next[k] = v;
   }
+  if (change.compaction === null) delete next.compaction;
+  else if (change.compaction !== undefined) next.compaction = change.compaction;
   return next;
 }
 

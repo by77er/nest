@@ -12,6 +12,7 @@ claude -p --input-format stream-json --output-format stream-json --verbose \
   --strict-mcp-config --mcp-config <config_dir>/nest-mcp.json \
   --permission-mode dontAsk --permission-prompts none --allowedTools "mcp__nest__*" \
   --disable-slash-commands \
+  [--settings '{"autoCompactWindow":…}'] \
   --system-prompt-file <config_dir>/nest-system-prompt.md \
   (--session-id <uuid> | --resume <session file>)
 ```

@@ -19,6 +19,9 @@ Turn behavior (by user text):
   harness's cue) and records `present` or `timeout`
 As Claude Code does under `-p` (docs: "Dynamic tool updates"), `notifications/tools/list_changed` from
 `nest mcp` makes it list the tools again.
+- `/compact`         → with slash commands on (no `--disable-slash-commands`): the `PreCompact` hook,
+                       whose stdout is the instructions, then `compact_boundary` and a `result`, as
+                       Claude Code 2.1.325 does; with them off, the refusal it prints
 - otherwise         → mcp__nest__Bash `echo <text>`
 As the model would, it reads a `PostToolUse` hook's `additionalContext` and works on it before
 stopping (another step, with that text), and a `Stop` hook's `decision: block` continues the turn
@@ -103,9 +106,11 @@ def hook(payload):
             except subprocess.TimeoutExpired:
                 text, code = "", "timeout"
             sync = "--sync" in args
+            # A PreCompact's stdout is instructions (plain text), not JSON.
+            parsed = (text if payload["hook_event_name"] == "PreCompact" else json.loads(text)) if text else {}
             if sync and text:
-                out = json.loads(text)
-            log("hook", event=payload["hook_event_name"], sync=sync, exit=code, output=json.loads(text) if text else {})
+                out = parsed
+            log("hook", event=payload["hook_event_name"], sync=sync, exit=code, output=parsed)
     return out
 
 class Mcp:
@@ -233,8 +238,10 @@ def tool(name, args):
     log("tool", name=name, args=args, decision=decision, text=text, is_error=is_error, interrupted=interrupted, context=context)
     return interrupted, context
 
+CONTEXT = {"input_tokens": 100, "cache_read_input_tokens": 50, "output_tokens": 20}  # 170 in the context
+
 def say(text):
-    emit({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}, "parent_tool_use_id": None})
+    emit({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": text}], "usage": CONTEXT}, "parent_tool_use_id": None})
     transcript({"type": "assistant", "text": text})
 
 def stop_chain():
@@ -297,7 +304,23 @@ def scripted(path):
     emit({"type": "result", "subtype": "success", "is_error": False, "num_turns": len(sc["steps"]), "duration_ms": 12, "total_cost_usd": 0.0,
           "usage": {"input_tokens": 100, "output_tokens": 20}, "stop_reason": "end_turn", "result": "done"})
 
+def compact(text):
+    if "--disable-slash-commands" in ARGS:
+        emit({"type": "result", "subtype": "success", "is_error": False, "num_turns": 0, "duration_ms": 1, "total_cost_usd": 0.0,
+              "usage": {"input_tokens": 0, "output_tokens": 0}, "result": "/compact isn't available in this environment."})
+        return
+    instructions = hook({"hook_event_name": "PreCompact", "trigger": "manual", "custom_instructions": text[len("/compact"):].strip() or None})
+    log("compact", instructions=instructions or None)
+    emit({"type": "system", "subtype": "status", "status": "compacting"})
+    emit({"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "manual", "pre_tokens": 170, "post_tokens": 40}})
+    transcript({"type": "system", "subtype": "compact_boundary"})
+    hook({"hook_event_name": "PostCompact", "trigger": "manual", "compact_summary": "summary"})
+    emit({"type": "result", "subtype": "success", "is_error": False, "num_turns": 0, "duration_ms": 3, "total_cost_usd": 0.0,
+          "usage": {"input_tokens": 0, "output_tokens": 0}, "stop_reason": None, "result": ""})
+
 def turn(text):
+    if text.startswith("/compact"):
+        return compact(text)
     # An agent's message (a spawn's task: "Message from <sender>: E2E <path>") runs a scenario too.
     msg = re.match(r"Message from \S+: (E2E .*)$", text, re.S)
     if msg:

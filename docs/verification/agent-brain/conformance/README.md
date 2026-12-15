@@ -464,3 +464,19 @@ Tests: `control-plane/test/restart-launch.test.ts`, "no turn starts while a rest
 | A repeating firing while an earlier one waits | turns.ts `pendingFiring`, agent.ts `timerFired` | yes (S-neutral) | No post: no input, no wake. |
 | The rollback notice | agent.ts:2948 `timerNotices` → `deliver(…, external = false)` (line 2957) | yes (F1/F2 class) | A platform note: it never clears `stop_quiet`; it queues a turn that a stop leaves waiting. Test: "the rollback notice is a platform note". |
 | A one-shot firing | agent.ts `timerFired` → `postInbox` → `inputArrived` | yes (unchanged) | A wake source after a stop, like any input (#134). |
+
+## idle compaction (compaction/controls, author's map, 2026-12-15)
+
+A `compact` turn ([compaction](../../../agents/compaction/)) is the platform's own: nothing redoes it, and it never holds the agent up. Where it touches the modelled actions:
+
+| Action | Code | Conforms | Note |
+|---|---|---|---|
+| `Release` (A-rule 3) with a compact `current_turn` | `AgentDO.release` (`agent.ts:1346`): completes it (`TurnQueue.complete`, active → done, mirrored messages back as one queued turn) when the pure `brainRelease` would release, then calls `brainRelease` again with `hasWork` from the new state | yes (S-neutral) | The record's patch is `brainRelease`'s, unchanged; only its `hasWork` input changes, so the release can only wake less, and the model's `RRelease` (wake = TRUE) over-approximates it. A message mirrored to the compaction is a queued turn by then, so it still wakes (unless stopped, as any). Test: "a message sent during a compaction comes back as a turn when the brain dies". |
+| Q4 (new lineage) with a compact `current_turn` | `AgentDO.onHello` (`agent.ts:2601`): `complete` in place of `recover` | yes (S-neutral) | Same step as Q4; no R. The pump that follows sends what was mirrored. Test: "a new runner process finds a compaction running". |
+| Q2 `Pump` | `AgentDO.pump` (`agent.ts:2949`): a claimed compact turn is dropped unsent (old runner, a turn behind it, stale) and `pump` recurses | partly (S-neutral) | The model has no drop: a claimed turn is always sent. `PUMP_GUARD` is checked first, unchanged, and the drop touches no brain field. |
+| Q7 / a stop | `AgentDO.stop` (`agent.ts:1379`), `restartOn` (`when: "idle"`, `agent.ts:904`): `dropQueuedCompact` in the step | yes (S-neutral) | Queued turns other than compactions are untouched; a running compaction is no longer `busy` for an idle restart, and the restart's condemn cuts it (nothing is redone). |
+| Wake sources | `idleCompact` (`compact` deadline, `agent.ts:3015`) → `enqueueTurn(external = false)` | yes (F1/F2 class) | Not input: never clears `stop_quiet`, and skipped when quiet since a stop, ended, or errored. |
+| Giving up a start | `compactWait` (`compact_wait` deadline, `agent.ts:3024`): a compaction still queued `COMPACT_STALE_MS` on is dropped, and a `wake` (or `retry`) intent with no brain and no other work is cleared (`NO_INTENT`) in the same step, its `intent` deadline after | yes (S-neutral) | As a stop's clearing, without `stop_quiet`: no brain exists, so nothing is condemned or started; a run of the intent in flight finds it changed (`unchanged`). The model's start is nondeterministic, so not starting is one of its behaviours. |
+
+The one-brain rule (S1) is untouched: no change decides where or whether a brain runs beyond `hasWork`. Not re-run in TLC: no modelled transition changed shape.
+

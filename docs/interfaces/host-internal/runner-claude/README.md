@@ -14,13 +14,14 @@ cd /var/lib/nest/empty && exec claude -p --input-format stream-json --output-for
   --permission-mode dontAsk --permission-prompts none \
   --allowedTools "mcp__nest__*,<builtin_tools…>" \
   --disable-slash-commands \
+  [--settings '{"autoCompactEnabled":<auto>,"autoCompactWindow":<window_tokens>}'] \
   --append-system-prompt-file <config_dir>/nest-system-prompt.md   # launch.system_prompt.mode=append (the worker template)
   # --system-prompt-file <config_dir>/nest-system-prompt.md        # mode=replace (the captain template)
   [--model <m>] [--effort <e>] \
   (--session-id <uuid> | --resume <transcript path> [--fork-session])
 ```
 
-Never `--bare` (ignores OAuth) or `--safe-mode` (drops MCP servers). The seeded worker's built-ins: `TaskCreate, TaskGet, TaskUpdate, TaskList, WebSearch, WebFetch`; the probes below also name `Agent` and `TodoWrite`. **Observed on 2.1.301** (`e2e/claude-verify`, with a real turn): `system/init.tools` lists `Task` (for `Agent`), the four task tools, `WebSearch` and `WebFetch`; `TodoWrite` is missing even when named, which is why the seeded worker leaves it out. A captain's `--tools ""` gives no built-ins. The runner logs `system/init.tools`.
+`--settings` is passed only when `launch.compaction` sets `auto` or `window_tokens`, with only those keys; `--disable-slash-commands` is left out only in a [compact turn's](../../../agents/compaction/#idle-compaction) process. Never `--bare` (ignores OAuth) or `--safe-mode` (drops MCP servers). The seeded worker's built-ins: `TaskCreate, TaskGet, TaskUpdate, TaskList, WebSearch, WebFetch`; the probes below also name `Agent` and `TodoWrite`. **Observed on 2.1.301** (`e2e/claude-verify`, with a real turn): `system/init.tools` lists `Task` (for `Agent`), the four task tools, `WebSearch` and `WebFetch`; `TodoWrite` is missing even when named, which is why the seeded worker leaves it out. A captain's `--tools ""` gives no built-ins. The runner logs `system/init.tools`.
 
 **Built-ins are an allowlist** (`nest_runner::agent::HOST_SAFE_BUILTINS`): `Agent`, `Task`, `TaskCreate`, `TaskGet`, `TaskUpdate`, `TaskList`, `TodoWrite`, `WebSearch`, `WebFetch`, `ListMcpResourcesTool`, `ReadMcpResourceTool`. A `launch.builtin_tools` naming anything else fails the start, and if `system/init.tools` reports anything else besides `mcp__*` tools the brain is killed (`--restricted` re-enables tools named individually in `--tools`), so a built-in Claude Code adds later is refused until reviewed.
 
@@ -64,6 +65,7 @@ Otherwise the runner kills the agent and reports `auth_check{ok:false}`. This al
 
 **stdin** (`host::claude::StreamIn`):
 - `{"type":"user","message":{"role":"user","content":[{"type":"text","text":…}]},"parent_tool_use_id":null}`
+- `/compact` as a user message's text, only in a compact turn's process (slash commands on)
 - `{"type":"control_request","request_id":…,"request":{"subtype":"interrupt"[,"cancel_queued":true]}}`
 
 **stdout** (`host::claude::StreamOut`; everything else parses as `Other`):
@@ -71,10 +73,11 @@ Otherwise the runner kills the agent and reports `auth_check{ok:false}`. This al
 | Line | Used for |
 |---|---|
 | `system/init` | `session_id`, `claude_code_version`, `apiKeySource`, `tools`, `capabilities` (`interrupt_receipt_v1`, `interrupt_cancel_queued_v1`) |
-| `assistant` / `user` | `AgentEvent` tool calls, results, text |
+| `assistant` / `user` | `AgentEvent` tool calls, results, text; a main-loop `assistant`'s `message.usage` is the context so far (input, cache and output tokens: `turn_completed.context_tokens`) |
 | `system/api_retry` | `error: "rate_limit"` → `AgentEventBody::RateLimited` |
 | `rate_limit_event` | quota signals (`status`, `rateLimitType`, `utilization`, `resetsAt`) |
 | `result` | turn end: `subtype`, `is_error`, `stop_reason`, `usage`, `total_cost_usd` |
+| `system/compact_boundary` | a compaction: `compact_metadata.post_tokens` is the context after it (`turn_completed.context_tokens`) |
 | `control_response` | interrupt receipt (`still_queued`) |
 
 Shapes checked against `@anthropic-ai/claude-agent-sdk` 0.3.296 type definitions. The `user` input shape omits `session_id`; a turn sent that way completes (checked on 2.1.301).
@@ -84,6 +87,14 @@ Shapes checked against `@anthropic-ai/claude-agent-sdk` 0.3.296 type definitions
 - **Resume:** with `CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`, `--resume` after a SIGKILL mid tool call continues the turn without input. The runner never sets it: AgentDO's recovery turn is the one way a turn continues ([sessions](../../../agents/sessions/)).
 - **`defer`:** a `defer` answer ends the run with `stop_reason: "tool_deferred"`, and `--resume` fires `PreToolUse` again for the same `tool_use_id`.
 - **Compaction:** `SessionStart` fires with `source: "compact"` after `/compact`, which needs slash commands enabled.
+
+### Compaction (checked on 2.1.325)
+
+Probes with haiku and nest's flags, 2026-12-15 ([compaction](../../../agents/compaction/)):
+- **`--settings` under `--restricted`:** inline JSON is loaded; with `autoCompactWindow: 100000` a session compacted at about 77.5k tokens (the window less about 20k), before its next request. Headless, Claude Code compacts only that way (reactively): never while idle (its `idleCompaction` timer is armed only for interactive sessions, read from the 2.1.325 bundle), and not at all when nothing older than the last exchange can be summarized.
+- **`PreCompact` stdout** of a successful sync hook reaches the summary as instructions (a marker in it appeared in the summary), for `/compact` and auto-compaction alike.
+- **`/compact` in `-p` stream-json** (not documented for `-p`): with `--disable-slash-commands`, a user message starting with `/compact` gets `/compact isn't available in this environment.` and never reaches the model; with slash commands on, it compacts with no model turn (a `compact_boundary` system line with `compact_metadata.post_tokens`, then a `result` with `num_turns: 0`, zero `usage` and `stop_reason: null`, kept in `protocol/claude-code/stream-out.jsonl`). A leading space makes it a plain prompt. With them on, the model's context is unchanged (no skill listing).
+- **Resume:** `--resume` after a compaction loads the compacted context, and the next request reads the prompt cache, also when it was written by a process started with the other slash-command setting.
 
 ### Hooks (checked on 2.1.316)
 
@@ -104,5 +115,6 @@ Every flag and variable used here is documented by Anthropic. Anything not confi
 | Headless mode, interrupt (SIGINT / control request), `system/init` capabilities, `system/api_retry` | [Headless](https://code.claude.com/docs/en/headless) |
 | `CLAUDE_CODE_OAUTH_TOKEN`, `claude setup-token`, credential precedence, `forceLoginMethod`, `allowedProviders` | [Authentication](https://code.claude.com/docs/en/authentication) |
 | `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`, `CLAUDE_CODE_MCP_ALLOWLIST_ENV`, `CLAUDE_CODE_SHELL_PREFIX` | [Environment variables](https://code.claude.com/docs/en/env-vars) |
-| Hook events, `async`, `timeout`, `onFailure`, decision output | [Hooks](https://code.claude.com/docs/en/hooks) |
+| Hook events, `async`, `timeout`, `onFailure`, decision output, `PreCompact` stdout as compaction instructions | [Hooks](https://code.claude.com/docs/en/hooks) |
+| `--settings`, `autoCompactEnabled`, `autoCompactWindow` | [Settings](https://code.claude.com/docs/en/settings) |
 | Personal-use terms for subscription OAuth | [Legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) |

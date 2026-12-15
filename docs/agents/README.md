@@ -26,7 +26,7 @@ agent runner → claude (no local               gateway ── vsock ──► g
 
 ```yaml
 template:      worker              # optional; the fields below override it
-launch:        {system_prompt, builtin_tools, model, effort}   # becomes Claude Code flags
+launch:        {system_prompt, builtin_tools, model, effort, compaction}   # becomes Claude Code flags; compaction: compaction/
 backend:       claude-code         # or api-loop (deferred)
 hands:         {sandbox, cwd?}     # or null
 capabilities:  [coordination, web, ...]   # see capabilities/
@@ -66,6 +66,7 @@ An agent lives until it **ends**: stopped for good, as opposed to an operator's 
 - **One memory system:** a keyed store the `memory` capability reaches (an external integration over MCP, [principle 9](../README.md#principles); the seeded `memory_read`/`memory_write` answer `not_implemented`). Claude Code's own auto memory is off for every agent (it's local to one host).
 - **The key index is bounded (designed):** for agents with memory, a `SessionStart` hook injects at most 200 keys, most recently written first, plus a count of the rest, at startup and after compaction. The agent lists more through the store's tools. Claude Code's own memory index loads 200 lines the same way ([memory](https://code.claude.com/docs/en/memory)).
 - **Upkeep:** the template asks the agent to update and prune memory as it goes, and the `memory` capability schedules a weekly [wake](capabilities/#schedules) asking it to consolidate.
+- **Compaction** follows the launch: its window, auto on or off, instructions for the summary, and compacting an idle session before its prompt cache expires. See [compaction/](compaction/).
 - **The session file is a cache** of a format Claude Code doesn't stabilize; the durable state is the R2 copy plus memory. See [sessions/](sessions/).
 
 ## Attach, share, fork

@@ -56,11 +56,11 @@ pub async fn serve_sync(rt: Arc<Runtime>, listener: UnixListener) {
             let peer = stream.peer_cred().ok().and_then(|c| c.pid());
             let Some(agent) = peer_agent(&rt, peer, &req.agent).await else {
                 tracing::warn!(agent = %req.agent, ?peer, "hook from a process that isn't that agent's brain; using the fallback");
-                let _ = framing::write_host(&mut stream, &HookDecisionResponse { output: fallback(&req.input) }).await;
+                let _ = framing::write_host(&mut stream, &HookDecisionResponse { output: fallback(&req.input), text: None }).await;
                 return;
             };
             let answer = decide(&rt, &req).await;
-            let written = framing::write_host(&mut stream, &HookDecisionResponse { output: answer.output.clone() }).await.is_ok();
+            let written = framing::write_host(&mut stream, &HookDecisionResponse { output: answer.output.clone(), text: answer.text.clone() }).await.is_ok();
             answer.settle(&agent, written);
         });
     }
@@ -131,6 +131,8 @@ fn fallback(input: &Value) -> HookOutput {
 #[derive(Default)]
 pub struct Answer {
     pub output: HookOutput,
+    /// Printed by `nest hook` as it is, instead of `output` (a `PreCompact`'s instructions).
+    pub text: Option<String>,
     handed: Vec<MessageId>,
     /// A `Stop` answer that blocks: the actor was told a continuation is owed.
     stop_blocked: bool,
@@ -200,6 +202,8 @@ pub async fn decide(rt: &Runtime, req: &HookDecisionRequest) -> Answer {
             return stop(&agent, &req.input);
         }
         "SessionStart" => session_start(&agent, &req.input),
+        // The launch's instructions become the compaction's (Claude Code reads the hook's stdout).
+        "PreCompact" => return Answer { text: agent.inner.lock().unwrap().compact_instructions.clone(), ..Default::default() },
         _ => HookOutput::default(),
     };
     output.into()
@@ -270,7 +274,7 @@ fn tool_boundary(agent: &Agent) -> Answer {
     }
     let additional_context = Some(mirror::render(&pending));
     let output = HookOutput { hook_specific_output: Some(HookSpecificOutput::PostToolUse { additional_context }), ..Default::default() };
-    Answer { output, handed: pending.into_iter().map(|m| m.id).collect(), stop_blocked: false }
+    Answer { output, text: None, handed: pending.into_iter().map(|m| m.id).collect(), stop_blocked: false }
 }
 
 /// Stop: hand pending inbox-mirror messages to the model as `decision: block`. The actor learns
@@ -287,7 +291,7 @@ fn stop(agent: &Agent, input: &Value) -> Answer {
         return Answer::default();
     }
     let output = HookOutput { decision: Some(TopLevelDecision::Block), reason: Some(mirror::render(&pending)), ..Default::default() };
-    Answer { output, handed: pending.into_iter().map(|m| m.id).collect(), stop_blocked: true }
+    Answer { output, text: None, handed: pending.into_iter().map(|m| m.id).collect(), stop_blocked: true }
 }
 
 /// SessionStart: rebase the tailer on the reported transcript path. Nothing is added to the
@@ -519,6 +523,19 @@ mod tests {
             o.hook_specific_output,
             Some(HookSpecificOutput::PermissionRequest { decision: PermissionRequestDecision::Allow { .. } })
         ));
+    }
+
+    /// PreCompact answers with the launch's instructions as plain text (Claude Code reads the hook's
+    /// stdout as the compaction's instructions), and with nothing when there are none.
+    #[tokio::test]
+    async fn pre_compact_prints_the_instructions() {
+        let (rt, a, _o, _c) = setup();
+        let input = json!({"hook_event_name": "PreCompact", "trigger": "auto", "custom_instructions": null});
+        let none = decide(&rt, &req(input.clone())).await;
+        assert_eq!((none.output, none.text), (HookOutput::default(), None));
+        a.inner.lock().unwrap().compact_instructions = Some("Keep the plan.".into());
+        let some = decide(&rt, &req(input)).await;
+        assert_eq!((some.output, some.text.as_deref()), (HookOutput::default(), Some("Keep the plan.")));
     }
 
     #[tokio::test]

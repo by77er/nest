@@ -312,6 +312,8 @@ impl Session {
             // Inbox files are put in the sandbox (or a line says why not), and `publish_file` is
             // offered once a `hello_ack` says `files`.
             files: true,
+            // A `compact` turn runs in a process of its own with slash commands on (`brain`).
+            compact: true,
         });
         tx.send(text(&hello)?).await?;
         let ack = loop {

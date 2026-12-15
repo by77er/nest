@@ -25,6 +25,6 @@
   "SuspendMode": ["memory", "disk_only"],
   "TaskStatus": ["running", "exited", "killed", "timed_out"],
   "TunnelState": ["none", "connecting", "connected"],
-  "TurnInputKind": ["user", "event_batch", "inbox", "ask_answer", "recovery"],
+  "TurnInputKind": ["user", "event_batch", "inbox", "ask_answer", "recovery", "compact"],
   "Urgency": ["low", "normal", "high"]
 }

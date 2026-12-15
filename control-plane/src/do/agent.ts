@@ -34,7 +34,7 @@ import { field, TRACE_PING, TRACE_PONG, TRACE_SOCKETS_MAX, type TraceBody, type 
 import { decodeCursor, encodeCursor, HISTORY_DEFAULT_LIMIT, type HistoryCursor, type HistoryPage, historyPage } from "../lib/trace-history";
 import { Deadlines, ReliableChannels, SerialQueue } from "../lib/reliable";
 import {
-  type AgentSpec, changedLaunch, joinRules, type LaunchChange, launchProblem, liveCapabilities, type RoleRecord, type RuleSource, type SpawnerOverrides, specFromRole,
+  type AgentSpec, changedLaunch, COMPACTION, joinRules, type LaunchChange, launchProblem, liveCapabilities, type RoleRecord, type RuleSource, type SpawnerOverrides, specFromRole,
   withoutRemovedRepoFields,
 } from "../lib/spec";
 import {
@@ -56,7 +56,7 @@ import {
 } from "../lib/brain";
 import type { AgentFacts } from "../lib/abandoned";
 import {
-  type AgentCache, type AgentExitReason, type AgentStart, type AgentToRunner, type ApprovalOutcome, type FileRef, type FileUploadOutcome, handsResolved,
+  type AgentCache, type AgentExitReason, type AgentStart, type AgentToRunner, type ApprovalOutcome, type Compaction, type FileRef, type FileUploadOutcome, handsResolved,
   type InboxMessage, MAX_FILE_BYTES, MAX_FILE_CHUNK_BYTES, MAX_INBOX_FILES, RunnerToAgent, type SegmentRef, type ToolDef, type ToolOutcome, type ToolRule,
   type TurnInput,
 } from "../protocol/control";
@@ -169,6 +169,11 @@ export interface AgentInfo extends AgentSpec, BrainFields {
    * them (signed when sent). Absent: it didn't, or it said hello before this release (each hello sets it again).
    */
   runner_files?: boolean;
+  /**
+   * That runner process's hello had `compact`: it runs a `compact` turn (docs/agents/compaction/). Absent: it
+   * didn't, and is sent none (each hello sets it again).
+   */
+  runner_compact?: boolean;
   /** Claude Code `system/init.capabilities`, from the latest `capabilities` event. */
   capabilities?: string[];
   /** When the transcript was last made durable (a recovery turn says where it ends). */
@@ -230,7 +235,7 @@ interface PreviousReleaseFields {
 }
 
 /** AgentDO's alarm keys (each needs a handler in `alarm()`). */
-type AgentDeadline = PhaseDeadline | "flush" | "activity" | "wake" | "wake_after_exit" | "intent" | "prune" | "end" | "reap" | "registry" | "client_events" | "seg_trash" | "rules" | "timer_notices" | "files";
+type AgentDeadline = PhaseDeadline | "flush" | "activity" | "wake" | "wake_after_exit" | "intent" | "prune" | "end" | "reap" | "registry" | "client_events" | "seg_trash" | "rules" | "timer_notices" | "files" | "compact" | "compact_wait";
 /**
  * A `sync` ask's window, `ask:<ask id>`: armed only by the previous release's `ask` tool, which left the
  * platform. One it armed still ends its waiting call here (`askWindowLapsed`); dropped next release.
@@ -317,7 +322,11 @@ export type StartResult =
   | { kind: "waiting"; host: string | null; cmd: null; waiting_for: string }
   | { kind: "none"; host: string | null; cmd: null };
 /** A restart on a changed launch (`restartWith`): what the start did, and the launch now stored. */
-export type RestartResult = StartResult & { launch: { model: string | null; effort: string | null } };
+export type RestartResult = StartResult & { launch: { model: string | null; effort: string | null; compaction: Compaction | null } };
+/** A compact turn not sent within this long of being queued is dropped (`pump`). */
+const COMPACT_STALE_MS = 5 * 60_000;
+/** A queued compaction found not yet stale is looked at again this much later. */
+const COMPACT_RECHECK_MS = 30_000;
 /** A condemned brain's escalation runs this long after its kill was sent, and again every so often. */
 const EXIT_WAIT_MS = 60_000;
 /** A kill that couldn't be sent is sent again after this long. */
@@ -502,6 +511,12 @@ export class AgentDO extends DurableObject<Env> {
   /** Work for a brain: a turn running or queued. */
   private hasWork(info: AgentInfo): boolean {
     return info.current_turn !== null || this.queue.hasQueued();
+  }
+
+  /** The agent's only work is compacting (no hands): its sandbox isn't woken for it. */
+  private onlyCompaction(info: AgentInfo): boolean {
+    const kinds = [...(info.current_turn ? [this.queue.kindOf(info.current_turn)] : []), ...this.queue.queuedKinds()];
+    return kinds.length > 0 && kinds.every((k) => k === "compact");
   }
 
   private load(): AgentInfo {
@@ -792,6 +807,8 @@ export class AgentDO extends DurableObject<Env> {
 
   /** Working, for the sandbox's idle refcount: a brain busy or in a turn (SessionStart says `ready` mid-turn). */
   private working(info: AgentInfo): boolean {
+    // A compaction uses no hands: it neither keeps the sandbox up nor ends in a turn-end checkpoint.
+    if (info.current_turn && this.queue.kindOf(info.current_turn) === "compact") return false;
     const state = agentState(info);
     return !WAKE_STATES.includes(state) && (WORKING_STATES.includes(state) || info.current_turn !== null);
   }
@@ -883,7 +900,9 @@ export class AgentDO extends DurableObject<Env> {
     // Only between turns, when asked: nothing runs and nothing is queued to start, checked in the step
     // that records the restart, so no turn can be admitted between the check and the restart that would cut it.
     if (when === "idle") {
-      const running = info.current_turn;
+      // A compaction never makes the agent busy: a queued one is dropped, a running one is cut by the restart.
+      this.queue.dropQueuedCompact();
+      const running = info.current_turn !== null && this.queue.kindOf(info.current_turn) !== "compact" ? info.current_turn : null;
       const next = running === null ? this.queue.nextQueued() : undefined;
       if (running !== null || next !== undefined) {
         throw new NestError(ErrorCodes.BUSY, running !== null ? `turn ${running} is running` : `turn ${next} is queued to start`, 409, true);
@@ -892,7 +911,7 @@ export class AgentDO extends DurableObject<Env> {
     await this.setIntent({ ...(hostHint ? { host_hint: hostHint } : {}), reason: "restart" }, change);
     const r = await this.runIntent(true);
     const now = this.load().launch;
-    return { ...(r ?? this.startStatus()), launch: { model: now.model ?? null, effort: now.effort ?? null } };
+    return { ...(r ?? this.startStatus()), launch: { model: now.model ?? null, effort: now.effort ?? null, compaction: now.compaction ?? null } };
   }
 
   /** FleetDO saw room for a brain: run a waiting intent now instead of at its backed-off retry. */
@@ -1081,7 +1100,7 @@ export class AgentDO extends DurableObject<Env> {
     }
     // The sandbox wakes alongside, so hands are ready sooner; the brain never waits for it. Only one
     // that can never run again stops the start.
-    if (info.hands) {
+    if (info.hands && !this.onlyCompaction(info)) {
       try {
         await this.sandboxStub(info.hands.sandbox).wake();
       } catch (e) {
@@ -1322,6 +1341,12 @@ export class AgentDO extends DurableObject<Env> {
   private async release(host: string, epoch: number, reason: AgentExitReason): Promise<boolean> {
     let d: ReturnType<typeof brainRelease> = null;
     const info = this.update((i) => {
+      // A compaction its brain didn't finish ends with it: nothing redoes one. Before the release is decided, so
+      // what was mirrored to it, back as a turn, is work that wakes the agent.
+      if (!i.ended && i.current_turn && this.queue.kindOf(i.current_turn) === "compact" && brainRelease(i, host, epoch, reason, false)) {
+        this.queue.complete(i.current_turn);
+        i.current_turn = null;
+      }
       d = brainRelease(i, host, epoch, reason, this.hasWork(i));
       if (d) Object.assign(i, d.patch);
       // Ended for good: the turn it was in is dropped with it (no brain will recover it).
@@ -1349,9 +1374,13 @@ export class AgentDO extends DurableObject<Env> {
     // Every start wanted before the stop ends here, with its alarm (N20); a run in flight finds the
     // intent changed at its re-check (`unchanged`).
     const waited = this.load().intent !== null;
-    const info = this.update((i) => Object.assign(i, NO_INTENT, { stop_epoch: i.agent_epoch, stop_quiet: true }));
+    const info = this.update((i) => {
+      // A compaction queued before the stop is for a cache the stop lets go: dropped, so it holds up nothing.
+      this.queue.dropQueuedCompact();
+      Object.assign(i, NO_INTENT, { stop_epoch: i.agent_epoch, stop_quiet: true });
+    });
     // Wakes armed before the stop (a release's, a sandbox move's) are for work the stop ends too.
-    await Promise.all([this.deadlines.clear("intent"), this.deadlines.clear("wake"), this.deadlines.clear("wake_after_exit")]);
+    await Promise.all([this.deadlines.clear("intent"), this.deadlines.clear("wake"), this.deadlines.clear("wake_after_exit"), this.deadlines.clear("compact")]);
     if (waited) await this.brainWaitEnded(info);
     const b = info.brain;
     if (!b || b.phase === "condemned") return;
@@ -2103,6 +2132,13 @@ export class AgentDO extends DurableObject<Env> {
   private async resolveHands(request: string): Promise<AgentToRunner> {
     const info = this.load();
     if (!info.hands) return handsResolved(request, { status: "error", error: errorBody(ErrorCodes.NOT_BOUND, "agent has no hands") });
+    // A brain whose only work is compacting uses no hands, and the runner resolves at its start: resolving would wake
+    // a suspended sandbox (`SandboxDO.resolve` does, placed or not). Not ready yet: a later turn's call resolves again.
+    if (this.onlyCompaction(info)) {
+      return handsResolved(request, {
+        status: "error", error: errorBody(ErrorCodes.SANDBOX_NOT_READY, "the agent is only compacting: its sandbox isn't woken for that", true), retry_after_ms: HANDS_RETRY_MS,
+      });
+    }
     const stub = this.sandboxStub(info.hands.sandbox);
     try {
       // A suspended, unplaced sandbox is placed on demand: no brain start will place it.
@@ -2550,6 +2586,8 @@ export class AgentDO extends DurableObject<Env> {
       // Set at every hello, so what a message is sent with follows the runner process it goes to.
       if (hello.files) i.runner_files = true;
       else delete i.runner_files;
+      if (hello.compact) i.runner_compact = true;
+      else delete i.runner_compact;
       i.start_attempts = 0;
       if (recovered && i.current_turn === recovered) i.current_turn = null;
       // A new runner process tails its file from what it is told is durable: a rewrite the old one left
@@ -2565,7 +2603,9 @@ export class AgentDO extends DurableObject<Env> {
       i.start_timeouts = 0;
     });
     // Q4, in the step that cleared `current_turn`: nothing can start another turn ahead of it.
-    if (recovered) this.queue.recover(recovered, this.recoveryNotes(info));
+    // A compaction isn't redone: it ends (what was mirrored to it comes back as a turn, which the pump below sends).
+    if (recovered && this.queue.kindOf(recovered) === "compact") this.queue.complete(recovered);
+    else if (recovered) this.queue.recover(recovered, this.recoveryNotes(info));
     const armed = this.armPhase(info.brain);
     this.sql.exec("DELETE FROM seg_buffer WHERE base < ?", info.recv_base);
     if (dropped) this.deleteStreamsAbove(info);
@@ -2801,6 +2841,8 @@ export class AgentDO extends DurableObject<Env> {
     const traced = traceOf(ev);
     if (traced) this.traceEmit(traced, ev.ts_ms, ev.turn, `${ev.epoch}.${ev.seq}.${ev.ts_ms}.${ev.type}`);
     const completed = ev.type === "turn_completed" && !!ev.turn && ev.turn === before.current_turn;
+    // A compact turn is the platform's own (docs/agents/compaction/): its client hears nothing of it.
+    const compactTurn = completed && this.queue.kindOf(ev.turn!) === "compact";
     // A turn's trailing `idle` may arrive while the next turn runs: an event stamped with another turn changes no state.
     const stale = !!ev.turn && ev.turn !== before.current_turn;
     const info = this.update((i) => {
@@ -2827,12 +2869,15 @@ export class AgentDO extends DurableObject<Env> {
           break;
       }
     });
+    // Idle compaction is armed (or cleared) in the step that ends the turn; at its time it runs only if the
+    // agent is still idle (`idleCompact`).
+    const compacting = completed ? this.compactDeadline(info, compactTurn, ev.type === "turn_completed" ? ev.context_tokens : undefined) : null;
     // Its client's events, in this step (`emit`); each id repeats with a resent batch.
     if (ev.type === "assistant_text" && !stale && before.current_turn) {
       this.kvPut("turn_text", { turn: before.current_turn, text: clip(ev.text, EVENT_TEXT_MAX) });
-    } else if (completed) {
+    } else if (completed && !compactTurn) {
       this.emit(info, `${info.agent}/turn/${ev.turn!}`, { type: "agent.turn_completed", agent: info.agent, turn: ev.turn!, text: this.turnText(ev.turn!) });
-    } else if (ev.type === "error") {
+    } else if (ev.type === "error" && !(ev.turn && this.queue.kindOf(ev.turn) === "compact")) {
       this.emit(info, `${info.agent}/error/${ev.epoch}.${ev.seq}.${ev.ts_ms}`, {
         type: "agent.error", agent: info.agent, code: ev.error.code, message: clip(ev.error.message, 2048),
       });
@@ -2851,6 +2896,7 @@ export class AgentDO extends DurableObject<Env> {
       // call through (that runner asks again): `approvalCheck` is what can.
       this.recordAsk(info, ev.call, ev.epoch, `Allow ${visible(ev.tool)}? (request ${visible(ev.call)})\n${describeArgs(ev.input ?? null)}`);
     }
+    await compacting;
     await this.syncActivity();
     if (completed) {
       // An ephemeral agent whose turn ended with nothing waiting is done (docs/agents/#lifetimes).
@@ -2880,11 +2926,16 @@ export class AgentDO extends DurableObject<Env> {
     const prior = requestId ? this.queue.turnFor(requestId) : undefined;
     if (prior) return prior;
     this.refuseEnded(info, "turns");
+    // A brain started only to compact didn't wake the sandbox: real work does, alongside (best effort, as at a start).
+    const wakeSandbox = !!info.hands && input.kind !== "compact" && this.onlyCompaction(info);
     const turn = this.queue.enqueue(input, requestId);
     if (tainted) this.kvPut("read_tainted", true);
     if (external) this.inputArrived();
     await this.pump();
     await this.wake();
+    if (wakeSandbox) {
+      await this.sandboxStub(info.hands!.sandbox).wake().catch((e: unknown) => console.warn(`agent ${info.agent}: waking ${info.hands!.sandbox} for a turn failed`, e));
+    }
     return turn;
   }
 
@@ -2897,6 +2948,14 @@ export class AgentDO extends DurableObject<Env> {
     if (!this.socket() || at.current_turn || at.intent?.reason === "restart") return;
     const next = this.queue.claimNext();
     if (!next) return;
+    const compact = next.input.kind === "compact";
+    // Dropped, not sent: for a runner that can't compact (no `compact` in its hello), which would read it as a
+    // prompt; with a turn queued behind it, which it would only delay; or stale (its brain took long to come, so the
+    // prompt cache it was for has likely gone, and the next turn would wait for a cold compaction).
+    if (compact && (!at.runner_compact || this.queue.hasQueued() || Date.now() - next.created_ms > COMPACT_STALE_MS)) {
+      this.queue.dropClaimed(next.turn);
+      return this.pump();
+    }
     const info = this.update((i) => {
       i.current_turn = next.turn;
       i.activity = "working";
@@ -2904,14 +2963,15 @@ export class AgentDO extends DurableObject<Env> {
     const { turn, recovers } = next;
     const continued = recovers ? this.queue.startOf(recovers) : undefined;
     let epoch: number | null = null;
-    if (info.hands) {
+    if (info.hands && !compact) {
       try {
         epoch = (await this.sandboxStub(info.hands.sandbox).info()).epoch;
       } catch (e) {
         console.warn(`agent ${info.agent}: reading the sandbox epoch at turn start failed`, e);
       }
     }
-    const due = !!info.hands && moveNoteDue({ epoch, told: info.told_sandbox_epoch, continued, movedMs: info.hands_moved_ms });
+    // A compact turn carries no prompt to put a note in: the next turn says it.
+    const due = !!info.hands && !compact && moveNoteDue({ epoch, told: info.told_sandbox_epoch, continued, movedMs: info.hands_moved_ms });
     const note = due ? await this.movedNote(info) : null;
     await this.hook("pump:beforeSend");
     // Re-checked: a new runner process may have recovered this turn meanwhile (its work would run twice).
@@ -2928,6 +2988,65 @@ export class AgentDO extends DurableObject<Env> {
     const input = this.wireInput(stored);
     this.pushReliable((seq) => ({ type: "run_turn", seq, turn, input }));
     await this.syncActivity();
+  }
+
+  // --- idle compaction (docs/agents/compaction/) -------------------------------------------------
+
+  /**
+   * At a turn's end: arm `compact` for `idle.after_s` from now if the launch asks for idle compaction and the
+   * context (`context_tokens`, which the runner reports) reached `idle.min_tokens`; otherwise clear it. A compact
+   * turn's own end clears it, so a compaction never schedules another.
+   */
+  private compactDeadline(info: AgentInfo, compactTurn: boolean, context: number | undefined): Promise<void> {
+    const idle = info.launch?.compaction?.idle;
+    const min = idle?.min_tokens ?? COMPACTION.min_tokens.default;
+    if (!idle || compactTurn || info.ended) return this.deadlines.clear("compact");
+    // A turn that made no model request (an API error, an interrupt before the first response) reports no
+    // context: the context is as the turn before left it, and so is its deadline.
+    if (context === undefined) return Promise.resolve();
+    if (context < min) return this.deadlines.clear("compact");
+    return this.deadlines.set("compact", Date.now() + (idle.after_s ?? COMPACTION.after_s.default) * 1000);
+  }
+
+  /** `compact` is due: an agent still idle since the turn that armed it is compacted, as a turn of its own. */
+  private async idleCompact(): Promise<void> {
+    if (!this.exists()) return;
+    const info = this.load();
+    // Only for a runner that can (its last hello said `compact`); `pump` checks again at send.
+    // Not after an operator's stop either: nothing would run it, and it would hold up a `when: "idle"` restart.
+    // Nor for an errored agent: its start would fail again, and tell its client of work it never asked for.
+    if (info.ended || quietSinceStop(info) || agentState(info) === "errored" || !info.launch?.compaction?.idle || !info.runner_compact || info.current_turn || this.queue.hasQueued()) return;
+    // Its give-up, armed before the turn is queued: lost in between, it finds nothing to give up.
+    await this.deadlines.set("compact_wait", Date.now() + COMPACT_STALE_MS + 1000);
+    await this.enqueueTurn({ kind: "compact", text: "" }, undefined, false, false);
+  }
+
+  /**
+   * `compact_wait` is due: a compaction still waiting for a brain `COMPACT_STALE_MS` after it was queued (no brain
+   * host had room, or none came up) is given up, with its `wake` start when nothing else waits, so it never keeps
+   * a brain host wanted for long (`pump` would drop it by then anyway). It only ever drops: a compaction is queued
+   * by `compact` alone, which a turn's end arms.
+   */
+  private async compactWait(): Promise<void> {
+    if (!this.exists()) return;
+    let info = this.load();
+    if (!info.current_turn && this.queue.queuedKinds().includes("compact")) {
+      let dropped = 0;
+      let waited = false;
+      info = this.update((i) => {
+        dropped = this.queue.dropQueuedCompact(Date.now() - COMPACT_STALE_MS);
+        // Only a start that was for work (`wake`, or its `retry`): an operator's, a restart's or a drain's stands.
+        if (dropped === 0 || this.hasWork(i) || (i.intent?.reason !== "wake" && i.intent?.reason !== "retry") || i.brain) return;
+        waited = true;
+        Object.assign(i, NO_INTENT);
+      });
+      // Early (an alarm may fire early): it looks again.
+      if (dropped === 0) await this.deadlines.set("compact_wait", Date.now() + COMPACT_RECHECK_MS);
+      else if (waited) {
+        await this.deadlines.clear("intent");
+        await this.brainWaitEnded(info);
+      }
+    }
   }
 
   // --- timers (docs/agents/capabilities/timers/) -------------------------------------------------
@@ -3110,10 +3229,13 @@ export class AgentDO extends DurableObject<Env> {
     if (tainted) this.kvPut("read_tainted", true);
     if (external) this.inputArrived();
     if (info.current_turn) {
+      const compacting = !!info.hands && this.queue.kindOf(info.current_turn) === "compact";
       this.queue.mirror(message, info.current_turn, requestId);
       const wire = this.wireMessage(message);
       this.pushReliable((seq) => ({ type: "inbox", seq, message: wire }));
       this.pushCache();
+      // It comes back as a turn when the compaction ends: its sandbox, not woken for the compaction, wakes now.
+      if (compacting) await this.sandboxStub(info.hands!.sandbox).wake().catch((e: unknown) => console.warn(`agent ${info.agent}: waking ${info.hands!.sandbox} for a message failed`, e));
     } else {
       this.queue.recordAsTurn(message, requestId);
       const input = { kind: "inbox" as const, text: inboxTurnText(message), ...(files.length ? { file_refs: files } : {}) };
@@ -4203,6 +4325,8 @@ export class AgentDO extends DurableObject<Env> {
         if (await this.outbox.handOff(this.env)) await this.deadlines.set("client_events", Date.now());
       },
       files: () => this.sweepFiles(),
+      compact: () => this.idleCompact(),
+      compact_wait: () => this.compactWait(),
     };
     // An end's deadlines a rolled-back release dropped (it has no handler for them) come back here: the
     // hourly `prune` keeps the alarm running.
@@ -4224,6 +4348,8 @@ export class AgentDO extends DurableObject<Env> {
       // Files whose retention a rolled-back release dropped (no handler for `files`).
       const filesDue = this.files.nextDue();
       if (filesDue !== null && !this.deadlines.has("files")) await this.deadlines.set("files", filesDue);
+      // A queued compaction's give-up a rolled-back release dropped (no handler for `compact_wait`): it only drops a stale one.
+      if (!this.deadlines.has("compact_wait") && this.queue.queuedKinds().includes("compact")) await this.deadlines.set("compact_wait", Date.now());
     }
     await this.deadlines.runDue(Date.now(), async (key) => {
       if (key.startsWith(ASK_DEADLINE)) return this.askWindowLapsed(key.slice(ASK_DEADLINE.length));

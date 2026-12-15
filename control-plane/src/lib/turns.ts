@@ -60,6 +60,8 @@ export interface QueuedTurn {
   input: TurnInput & StoredFiles;
   /** For a recovery turn, the interrupted turn it continues. */
   recovers: string | null;
+  /** When it was queued. */
+  created_ms: number;
 }
 
 /** When a turn started, and its sandbox's epoch then (null: not recorded). */
@@ -118,6 +120,22 @@ export class TurnQueue {
     return this.insert(input, this.ord("MAX") + 1, requestId, null, now);
   }
 
+  /** Drop every queued compact turn (a stop, an idle restart: a compaction never waits for them); how many. */
+  dropQueuedCompact(createdBefore = Infinity): number {
+    return this.apply("drop", `status = '${TURN.queued}' AND json_extract(input, '$.kind') = 'compact' AND created_ms < ?`, createdBefore);
+  }
+
+  /** Drop one claimed turn that was never sent (`pump`); whether it was. */
+  dropClaimed(turn: string): boolean {
+    return this.apply("drop", `turn = ? AND status = '${TURN.active}'`, turn) > 0;
+  }
+
+  /** The kinds of the queued turns, in order. */
+  queuedKinds(): TurnInput["kind"][] {
+    return this.sql.exec<{ input: string }>(`SELECT input FROM turns WHERE status = '${TURN.queued}' ORDER BY ord`).toArray()
+      .map((r) => (JSON.parse(r.input) as TurnInput).kind);
+  }
+
   hasQueued(): boolean {
     return this.sql.exec(`SELECT 1 FROM turns WHERE status = '${TURN.queued}' LIMIT 1`).toArray().length > 0;
   }
@@ -149,12 +167,12 @@ export class TurnQueue {
 
   /** Q2: the oldest queued turn becomes active (synchronously, so it is claimed once). */
   claimNext(now = Date.now()): QueuedTurn | undefined {
-    const next = this.sql.exec<{ turn: string; input: string; recovers: string | null }>(
-      `SELECT turn, input, recovers FROM turns WHERE status = '${TURN.queued}' ORDER BY ord LIMIT 1`).toArray()[0];
+    const next = this.sql.exec<{ turn: string; input: string; recovers: string | null; created_ms: number }>(
+      `SELECT turn, input, recovers, created_ms FROM turns WHERE status = '${TURN.queued}' ORDER BY ord LIMIT 1`).toArray()[0];
     if (!next) return undefined;
     this.apply("claim", "turn = ?", next.turn);
     this.sql.exec("UPDATE turns SET started_ms = ? WHERE turn = ?", now, next.turn);
-    return { turn: next.turn, input: JSON.parse(next.input) as TurnInput & StoredFiles, recovers: next.recovers };
+    return { turn: next.turn, input: JSON.parse(next.input) as TurnInput & StoredFiles, recovers: next.recovers, created_ms: next.created_ms };
   }
 
   recordHandsEpoch(turn: string, epoch: number): void {
@@ -203,8 +221,17 @@ export class TurnQueue {
   recover(turn: string, notes: string[], now = Date.now()): boolean {
     const row = this.sql.exec<{ input: string }>("SELECT input FROM turns WHERE turn = ?", turn).toArray()[0];
     if (!row || this.apply("recover", "turn = ?", turn) === 0) return false;
-    this.insert(recoveryInput(JSON.parse(row.input) as TurnInput & StoredFiles, notes), this.ord("MIN") - 1, null, turn, now);
+    const input = JSON.parse(row.input) as TurnInput & StoredFiles;
+    // A compaction cut short has nothing to continue (AgentDO completes one instead): never redone.
+    if (input.kind === "compact") return false;
+    this.insert(recoveryInput(input, notes), this.ord("MIN") - 1, null, turn, now);
     return true;
+  }
+
+  /** The kind of `turn`'s input, if it is stored. */
+  kindOf(turn: string): TurnInput["kind"] | undefined {
+    const row = this.sql.exec<{ input: string }>("SELECT input FROM turns WHERE turn = ?", turn).toArray()[0];
+    return row ? (JSON.parse(row.input) as TurnInput).kind : undefined;
   }
 
   /**

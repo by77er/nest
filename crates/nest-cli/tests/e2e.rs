@@ -333,6 +333,10 @@ impl Harness {
     }
 
     fn start_agent(&self, oauth: &str, resume: Option<SessionResume>) {
+        self.start_agent_with(oauth, resume, None);
+    }
+
+    fn start_agent_with(&self, oauth: &str, resume: Option<SessionResume>, compaction: Option<control::Compaction>) {
         let start = control::AgentStart {
             agent: AgentId(AGENT.into()),
             role: None,
@@ -346,6 +350,7 @@ impl Harness {
                 effort: Some("high".into()),
                 builtin_tools: claude::WORKER_BUILTIN_TOOLS.iter().map(|s| s.to_string()).collect(),
                 system_prompt: SystemPrompt::Append { text: "You are a nest worker.".into() },
+                compaction,
             },
             oauth_token: oauth.into(),
             session_ws_url: self.agentdo.url.clone(),
@@ -662,7 +667,7 @@ fn unreadable_sync_hook_input_is_denied_not_passed_through() {
                 }),
                 ..Default::default()
             };
-            let _ = nest_protocol::host::frame::write(&mut s, &HookDecisionResponse { output });
+            let _ = nest_protocol::host::frame::write(&mut s, &HookDecisionResponse { output, text: None });
         }
     });
     let env = [("NEST_AGENT_ID", "agt_x"), ("NEST_HOOK_SOCK", sock.to_str().unwrap())];
@@ -746,6 +751,64 @@ async fn turn_arriving_during_idle_exit_resumes_claude_code() {
     let i = argv.iter().position(|a| *a == "--resume").expect("second run resumes");
     assert!(argv[i + 1].ends_with(".jsonl"));
     assert_eq!(runs[0]["session"], runs[1]["session"], "same session");
+}
+
+/// A compact turn runs alone in a `--resume`d process with slash commands on, whose `PreCompact`
+/// hook prints the launch's instructions; the turns before and after it run with them off, and every
+/// turn reports the context it left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compact_turn_runs_in_its_own_process() {
+    let h = Harness::new(Duration::from_secs(2)).await;
+    let compaction = control::Compaction {
+        window_tokens: Some(150_000),
+        instructions: Some("Keep the open questions.".into()),
+        ..control::Compaction::default()
+    };
+    std::fs::create_dir_all(h.config_dir()).unwrap();
+    // Each process lingers after stdin EOF, so turn b arrives while the compact turn's exits (with
+    // nothing waiting, the brain would end there, idle, and AgentDO's next turn start a new one).
+    std::fs::write(h.config_dir().join("fake-exit-delay-ms"), "1500").unwrap();
+    h.start_agent_with(OAUTH, None, Some(compaction));
+    h.nestd.expect("started", |e| matches!(e, RunnerEvent::AgentStarted { .. }).then_some(())).await;
+    h.send_cache(vec![]).await;
+    h.run_turn("trn_a", "first").await;
+    h.agentdo.wait_for("turn a", |l| turn_completed(l, "trn_a")).await;
+    h.agentdo
+        .send(|seq| AgentToRunner::RunTurn { seq, turn: TurnId("trn_c".into()), input: TurnInput { kind: TurnInputKind::Compact, text: String::new(), files: vec![] } })
+        .await;
+    h.agentdo.wait_for("compact turn", |l| turn_completed(l, "trn_c")).await;
+    h.run_turn("trn_b", "after").await;
+    h.agentdo.wait_for("turn b", |l| turn_completed(l, "trn_b")).await;
+    let contexts: Vec<_> = h.agentdo.wait_for("contexts", |l| {
+        let c: Vec<_> = l.events.iter().filter_map(|e| match &e.body {
+            AgentEventBody::TurnCompleted { context_tokens, .. } => Some((e.turn.as_ref().unwrap().0.clone(), *context_tokens)),
+            _ => None,
+        }).collect();
+        (c.len() == 3).then_some(c)
+    }).await;
+    assert_eq!(contexts, [("trn_a".into(), Some(170)), ("trn_c".into(), Some(40)), ("trn_b".into(), Some(170))]);
+    // Each process logs its run as it exits: the last one, idle.
+    let reason = h.nestd.expect("exit", |e| if let RunnerEvent::AgentExited { reason, .. } = e { Some(*reason) } else { None }).await;
+    assert_eq!(reason, ExitReason::Idle);
+
+    let runs = h.runs();
+    assert_eq!(runs.len(), 3, "the first process, the compact turn's, and the one after: {runs:?}");
+    let argv = |r: &Value| -> Vec<String> { r["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect() };
+    let flags: Vec<bool> = runs.iter().map(|r| argv(r).iter().any(|a| a == "--disable-slash-commands")).collect();
+    assert_eq!(flags, [true, false, true], "slash commands are on only for the compact turn");
+    for r in &runs {
+        let a = argv(r);
+        let i = a.iter().position(|x| x == "--settings").expect("--settings");
+        assert_eq!(a[i + 1], r#"{"autoCompactWindow":150000}"#);
+        assert_eq!(r["session"], runs[0]["session"], "one session throughout");
+    }
+    let inputs = |r: &Value| -> Vec<String> {
+        r["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "user_input").map(|e| e["text"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(inputs(&runs[1]), ["/compact"], "the compact process ran nothing else");
+    let compacted = runs[1]["events"].as_array().unwrap().iter().find(|e| e["kind"] == "compact").expect("compacted");
+    assert_eq!(compacted["instructions"], "Keep the open questions.");
+    assert_eq!(inputs(&runs[2]), ["after"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
