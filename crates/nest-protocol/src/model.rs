@@ -607,8 +607,8 @@ pub enum AgentEventBody {
         stop_reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
-        /// Tokens in the context at the turn's end: its last request's input, or a compaction's
-        /// result. Absent when the turn made no request.
+        /// Tokens in the context at the turn's end: its last request's input, cache and output
+        /// tokens, or a compaction's result. Absent when the turn made no request.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context_tokens: Option<u64>,
     },

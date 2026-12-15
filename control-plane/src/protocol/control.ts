@@ -220,6 +220,11 @@ export const Compaction = z.object({
   idle: z.object({ after_s: z.number().int().optional(), min_tokens: z.number().int().optional() }).optional(),
 });
 export type Compaction = z.output<typeof Compaction>;
+/** As a caller writes it (an owner's restart): unknown fields refused, so a misspelt one isn't silently dropped. */
+export const CompactionInput = z.strictObject({
+  ...Compaction.shape,
+  idle: z.strictObject({ after_s: z.number().int().optional(), min_tokens: z.number().int().optional() }).optional(),
+});
 
 export const LaunchConfig = z.object({
   model: z.string().optional(),

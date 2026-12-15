@@ -181,6 +181,54 @@ describe("idle compaction", () => {
     ws.close();
   });
 
+  it("after an operator's stop nothing is queued: the stop clears the deadline, and one due anyway does nothing", async () => {
+    const s = await setup({ idle: IDLE });
+    const ws = await runner(s);
+    finish(ws, s, await userTurn(s.agent, ws, "first"), "user", 30_000);
+    await eventually("compact to be armed", () => compactAt(s.agent));
+    expect((await admin(`/v1/agents/${s.agent}/stop`, { method: "POST", body: {} })).status).toBe(200);
+    expect(await compactAt(s.agent)).toBeNull();
+    // One a rolled-back release left armed comes due after the stop.
+    await runInDurableObject(agentStub(s.agent), (_i: AgentDO, st) => {
+      st.storage.sql.exec("INSERT OR REPLACE INTO deadlines (key, at) VALUES ('compact', 0)");
+    });
+    await runDue(agentStub(s.agent));
+    expect((await turnKinds(s.agent)).filter((k) => k.startsWith("compact"))).toEqual([]);
+    ws.close();
+  });
+
+  it("due with a turn queued (its brain not connected yet): nothing is queued", async () => {
+    const s = await setup({ idle: IDLE });
+    await adminJson(`/v1/agents/${s.agent}/turns`, { body: { text: "waiting" } }, 201);
+    await runInDurableObject(agentStub(s.agent), (_i: AgentDO, st) => {
+      const info = JSON.parse(st.storage.sql.exec<{ value: string }>("SELECT value FROM kv WHERE key = 'info'").one().value);
+      info.runner_compact = true;
+      st.storage.sql.exec("UPDATE kv SET value = ? WHERE key = 'info'", JSON.stringify(info));
+      st.storage.sql.exec("INSERT OR REPLACE INTO deadlines (key, at) VALUES ('compact', 0)");
+    });
+    await runDue(agentStub(s.agent));
+    expect(await turnKinds(s.agent)).toEqual(["user:queued"]);
+  });
+
+  it("an agent whose only work is compacting has no work for a brain once its compact turn is gone, and wakes no sandbox", async () => {
+    const s = await setup({ idle: IDLE });
+    await runInDurableObject(agentStub(s.agent), async (i: AgentDO) => {
+      const only = () => (i as any).onlyCompaction((i as any).load());
+      expect(only()).toBe(false);
+      await i.enqueueTurn({ kind: "compact", text: "" }, undefined, false, false);
+      expect(only()).toBe(true);
+      await i.enqueueTurn({ kind: "user", text: "real work" }, undefined, false, false);
+      expect(only()).toBe(false);
+    });
+    // A compact turn its brain left running (it died meanwhile) is no work: it isn't redone.
+    const t = await setup({ idle: IDLE });
+    const ws = await runner(t);
+    await runInDurableObject(agentStub(t.agent), (i: AgentDO) => i.enqueueTurn({ kind: "compact", text: "" }, undefined, false, false));
+    await ws.next("run_turn");
+    expect(await runInDurableObject(agentStub(t.agent), (i: AgentDO) => [(i as any).hasWork((i as any).load()), (i as any).onlyCompaction((i as any).load())])).toEqual([false, true]);
+    ws.close();
+  });
+
   it("a runner without compact (a previous release's) is sent none: not queued when due, dropped if one was queued", async () => {
     const s = await setup({ idle: IDLE });
     const ws = await runner(s, false);
@@ -229,6 +277,10 @@ describe("restarting with compaction", () => {
     const bad = await admin(`/v1/agents/${s.agent}/start`, { method: "POST", body: { restart: true, launch: { compaction: { window_tokens: 50_000 } } } });
     expect(bad.status).toBe(400);
     expect(JSON.stringify(await bad.json())).toContain("window_tokens");
+    // A misspelt field is refused, never dropped (which would turn idle compaction on with its defaults).
+    for (const compaction of [{ idle: { afters: 600 } }, { windw_tokens: 200_000 }]) {
+      expect((await admin(`/v1/agents/${s.agent}/start`, { method: "POST", body: { restart: true, launch: { compaction } } })).status, JSON.stringify(compaction)).toBe(400);
+    }
 
     const compaction = { window_tokens: 200_000, instructions: "Keep the plan.", idle: { after_s: 1800 } };
     const res = await admin(`/v1/agents/${s.agent}/start`, { method: "POST", body: { restart: true, launch: { compaction } } });

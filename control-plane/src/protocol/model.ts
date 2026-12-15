@@ -333,7 +333,7 @@ export const AgentEventVariants = [
   }),
   z.object({
     ...agentEventBase, type: z.literal("turn_completed"), stop_reason: z.string(), usage: Usage.optional(),
-    /** Tokens in the context at the turn's end (its last request's input, or a compaction's result); absent from older runners. */
+    /** Tokens in the context at the turn's end (its last request's input, cache and output tokens, or a compaction's result); absent from older runners. */
     context_tokens: U64.optional(),
   }),
   z.object({

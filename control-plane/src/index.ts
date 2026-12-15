@@ -8,7 +8,7 @@ import { clientSender, OPERATOR_SENDER } from "./lib/senders";
 import { asNestError, errorResponse, json, NestError, newId, timingSafeEqual } from "./lib/util";
 import { checkHealth, healthProbes } from "./lib/health";
 import { CONFIG_DIGEST } from "./lib/build";
-import { Compaction, EnrollRequest, LaunchConfig, MAX_FILE_BYTES, MAX_INBOX_FILES, ToolRule } from "./protocol/control";
+import { CompactionInput, EnrollRequest, LaunchConfig, MAX_FILE_BYTES, MAX_INBOX_FILES, ToolRule } from "./protocol/control";
 import { createHash } from "node:crypto";
 import { contentDisposition, FILE_ID, fileKey, mediaType } from "./lib/files";
 import { Capability, CatalogName, EntryName, OperatorOverrides, RemovedRepoFields, type SpawnerOverrides, type Template, TemplateInput } from "./lib/spec";
@@ -1167,7 +1167,7 @@ export const ROUTES: Route[] = [
       host: HostId.optional(),
       restart: z.boolean().optional(),
       launch: z.strictObject({
-        model: z.string().nullable().optional(), effort: z.string().nullable().optional(), compaction: Compaction.nullable().optional(),
+        model: z.string().nullable().optional(), effort: z.string().nullable().optional(), compaction: CompactionInput.nullable().optional(),
       }).optional(),
       when: z.literal("idle").optional(),
     }),

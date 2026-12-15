@@ -506,9 +506,15 @@ export class AgentDO extends DurableObject<Env> {
   // State
   // ---------------------------------------------------------------------------------------------
 
-  /** Work for a brain: a turn running or queued. */
+  /** Work for a brain: a turn running or queued. A compact turn left running by a brain that's gone isn't: it is never redone. */
   private hasWork(info: AgentInfo): boolean {
-    return info.current_turn !== null || this.queue.hasQueued();
+    return (info.current_turn !== null && this.queue.kindOf(info.current_turn) !== "compact") || this.queue.hasQueued();
+  }
+
+  /** The agent's only work is compacting (no hands): its sandbox isn't woken for it. */
+  private onlyCompaction(info: AgentInfo): boolean {
+    const kinds = [...(info.current_turn ? [this.queue.kindOf(info.current_turn)] : []), ...this.queue.queuedKinds()];
+    return kinds.length > 0 && kinds.every((k) => k === "compact");
   }
 
   private load(): AgentInfo {
@@ -1090,7 +1096,7 @@ export class AgentDO extends DurableObject<Env> {
     }
     // The sandbox wakes alongside, so hands are ready sooner; the brain never waits for it. Only one
     // that can never run again stops the start.
-    if (info.hands) {
+    if (info.hands && !this.onlyCompaction(info)) {
       try {
         await this.sandboxStub(info.hands.sandbox).wake();
       } catch (e) {
@@ -1360,7 +1366,7 @@ export class AgentDO extends DurableObject<Env> {
     const waited = this.load().intent !== null;
     const info = this.update((i) => Object.assign(i, NO_INTENT, { stop_epoch: i.agent_epoch, stop_quiet: true }));
     // Wakes armed before the stop (a release's, a sandbox move's) are for work the stop ends too.
-    await Promise.all([this.deadlines.clear("intent"), this.deadlines.clear("wake"), this.deadlines.clear("wake_after_exit")]);
+    await Promise.all([this.deadlines.clear("intent"), this.deadlines.clear("wake"), this.deadlines.clear("wake_after_exit"), this.deadlines.clear("compact")]);
     if (waited) await this.brainWaitEnded(info);
     const b = info.brain;
     if (!b || b.phase === "condemned") return;
@@ -2114,9 +2120,10 @@ export class AgentDO extends DurableObject<Env> {
     if (!info.hands) return handsResolved(request, { status: "error", error: errorBody(ErrorCodes.NOT_BOUND, "agent has no hands") });
     const stub = this.sandboxStub(info.hands.sandbox);
     try {
-      // A suspended, unplaced sandbox is placed on demand: no brain start will place it.
+      // A suspended, unplaced sandbox is placed on demand: no brain start will place it. Not for a brain whose only
+      // work is compacting (the runner resolves at its start, before any hands call): a later turn's call resolves again.
       const cur = await stub.info();
-      if (!cur.host && cur.placing === null && cur.state === "suspended") await stub.wake();
+      if (!cur.host && cur.placing === null && cur.state === "suspended" && !this.onlyCompaction(this.load())) await stub.wake();
     } catch (e) {
       console.warn(`agent ${info.agent}: waking ${info.hands.sandbox} for hands failed`, e);
     }
@@ -2848,7 +2855,7 @@ export class AgentDO extends DurableObject<Env> {
       this.kvPut("turn_text", { turn: before.current_turn, text: clip(ev.text, EVENT_TEXT_MAX) });
     } else if (completed && !compactTurn) {
       this.emit(info, `${info.agent}/turn/${ev.turn!}`, { type: "agent.turn_completed", agent: info.agent, turn: ev.turn!, text: this.turnText(ev.turn!) });
-    } else if (ev.type === "error") {
+    } else if (ev.type === "error" && !(ev.turn && this.queue.kindOf(ev.turn) === "compact")) {
       this.emit(info, `${info.agent}/error/${ev.epoch}.${ev.seq}.${ev.ts_ms}`, {
         type: "agent.error", agent: info.agent, code: ev.error.code, message: clip(ev.error.message, 2048),
       });
@@ -2975,7 +2982,8 @@ export class AgentDO extends DurableObject<Env> {
     if (!this.exists()) return;
     const info = this.load();
     // Only for a runner that can (its last hello said `compact`); `pump` checks again at send.
-    if (info.ended || !info.launch?.compaction?.idle || !info.runner_compact || info.current_turn || this.queue.hasQueued()) return;
+    // Not after an operator's stop either: nothing would run it, and it would hold up a `when: "idle"` restart.
+    if (info.ended || quietSinceStop(info) || !info.launch?.compaction?.idle || !info.runner_compact || info.current_turn || this.queue.hasQueued()) return;
     await this.enqueueTurn({ kind: "compact", text: "" }, undefined, false, false);
   }
 

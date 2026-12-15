@@ -120,6 +120,12 @@ export class TurnQueue {
     return this.insert(input, this.ord("MAX") + 1, requestId, null, now);
   }
 
+  /** The kinds of the queued turns, in order. */
+  queuedKinds(): TurnInput["kind"][] {
+    return this.sql.exec<{ input: string }>(`SELECT input FROM turns WHERE status = '${TURN.queued}' ORDER BY ord`).toArray()
+      .map((r) => (JSON.parse(r.input) as TurnInput).kind);
+  }
+
   hasQueued(): boolean {
     return this.sql.exec(`SELECT 1 FROM turns WHERE status = '${TURN.queued}' LIMIT 1`).toArray().length > 0;
   }
@@ -206,7 +212,7 @@ export class TurnQueue {
     const row = this.sql.exec<{ input: string }>("SELECT input FROM turns WHERE turn = ?", turn).toArray()[0];
     if (!row || this.apply("recover", "turn = ?", turn) === 0) return false;
     const input = JSON.parse(row.input) as TurnInput & StoredFiles;
-    // A compaction cut short has nothing to continue: the session is as it was, and the next idle period compacts it.
+    // A compaction cut short has nothing to continue: the session is as it was, and the next turn's end arms another.
     if (input.kind === "compact") return false;
     this.insert(recoveryInput(input, notes), this.ord("MIN") - 1, null, turn, now);
     return true;
