@@ -80,14 +80,15 @@ kind  := 0x00 JSON (one UTF-8 JSON object)  |  0x01 DATA (opaque bytes)
 
 A memory snapshot keeps the guest agent it was taken with ([guest agent](../../sandbox/guest-agent/#versions)), so the host serves a range of guest versions.
 
-- **Range:** nestd accepts a hello whose `protocol_version` is in `[MIN_SUPPORTED_PROTOCOL_VERSION, PROTOCOL_VERSION]` (`nest_protocol::guest`; 1 and 2). Outside it, nestd replies `error{unsupported_version}`, closes, and fails the sandbox's start or resume with that code at once, never by a readiness timeout.
+- **Range:** nestd accepts a hello whose `protocol_version` is in `[min_supported, current]` (1 and 2; today `nest_protocol::guest` has only `PROTOCOL_VERSION`, 1). Outside it, nestd replies `error{unsupported_version}`, closes, and fails the sandbox's start or resume with that code at once, never by a readiness timeout.
 - **Paused restores:** the check runs on `hello`, which a paused VM doesn't send. nestd never resumes a VM only to read it.
-- **The host speaks the guest's version.** nestd passes the guest's `protocol_version` and `capabilities` to the gateway, and SandboxDO's `resolve` reports them to each client ([gateway](../gateway/)). Every `HandsRequest` carries the guest's version, and a guest refuses any other (`unsupported_version`).
+- **The host speaks the guest's version** (built). nestd passes the guest's `protocol_version` and `capabilities` to the gateway, and SandboxDO's `resolve` reports them to each client ([gateway](../gateway/)). Every `HandsRequest` carries the guest's version, and a guest refuses any other (`unsupported_version`).
 - **Capabilities gate features,** not version numbers. The host sends a request only if the guest advertised it, and otherwise answers its own caller `unsupported`. A v2 guest answers a request `type`, `tool` or ingress `mode` it doesn't know with `error{unsupported, executed: false}` (on control, with `reply_to`), never a close or silence. A v1 guest replies `bad_request` without `reply_to`, so the host never relies on it.
 
 | Capability | Since | Feature |
 |---|---|---|
 | `pty`, `cgroup_v2`, `pdf` | 1 | PTYs, cgroup kills, PDF pages |
+| `file_transfer` | 1 | [file transfer](#file-transfer) (`FileGet`, `FilePut`) |
 | `fsfreeze` | 1 | Deprecated: not advertised (older guests may still report it); nothing gates on it |
 | `flush` | 2 | the `flush` request |
 | `call_status` | 2 | [call lookup](#refusals-and-call-records-v2) |
@@ -232,7 +233,7 @@ Field names, defaults and limits mirror Claude Code's built-in tools ([tools ref
 **`Write {file_path, content}`**
 - Creates parent directories and writes the file **in place** (truncate + write, following symlinks and keeping hard links, owner, mode, ACLs and xattrs), like Claude Code's own Write. Not atomic.
 - v2: **atomic when safe.** If the target (after following symlinks) is new, or a regular file the writing user owns with one link and no ACL, the content goes to a temporary file in the same directory, which gets the target's mode, group and xattrs and is renamed over it: readers see the old or the new content, never a partial file. A directory that refuses the temporary file, or a failed rename (e.g. a bind mount), falls back to in place.
-- Neither path fsyncs. Durability comes from the commit's `flush` ([flush before commit](../../sandbox/state/disk/#flush-before-commit)).
+- The in-place write ends with `fdatasync` (`sync_data`, `files.rs`); a sandbox's durability still comes from the commit's `flush` ([flush before commit](../../sandbox/state/disk/#flush-before-commit)).
 - If the file **exists and this agent hasn't fully read it** → `is_error`: `File has not been read yet. Read it first before writing to it.`
 - If it **changed since that read** (size differs, or same size with a different mtime and different content; an mtime-only change such as `touch` doesn't count) → `is_error`: `File has been modified since read, either by the user or by a linter. Read it again before attempting to write it.`
 - Non-regular files → `is_error`.
@@ -256,8 +257,7 @@ Field names, defaults and limits mirror Claude Code's built-in tools ([tools ref
 - Walks at most 500 000 entries (the note then says the search stopped early) and keeps only the newest 100 matches in memory; cancellation is checked while walking.
 
 **`Grep {pattern, path?, glob?, type?, output_mode?, -i, -n, -A, -B, -C, multiline?, head_limit?, offset?}`**
-- Searches **hidden files** (`rg --hidden`, excluding `.git/`) while still respecting `.gitignore`, matching Claude Code's built-in Grep.
-- Runs `rg` (the image ships ripgrep). It respects `.gitignore`.
+- Runs `rg` (the image ships ripgrep). Searches **hidden files** (`--hidden`, excluding `.git/`) while still respecting `.gitignore`, matching Claude Code's built-in Grep.
 - **Output modes** (default `files_with_matches`):
   - `files_with_matches`: paths only.
   - `content`: `path:line:text` (line numbers when `-n`), plus context lines when `-A`/`-B`/`-C` are set.
@@ -268,7 +268,7 @@ Field names, defaults and limits mirror Claude Code's built-in tools ([tools ref
 
 ### File transfer
 
-> **Guest built** (2026-12-05): the guest serves these ops and advertises `file_transfer`; the runner sends them ([runner](../../agents/runner/#sandbox-files)) ([pending contract changes](../README.md#pending-contract-changes)). A guest image built before it refuses them (`bad_request`).
+> **Built** (2026-12-05): the guest serves these ops and advertises `file_transfer`; the runner sends them ([runner](../../agents/runner/#sandbox-files)).
 
 `FileGet` and `FilePut` move a file's bytes between the runner and the sandbox, for [sandbox files](../control-host/session/#sandbox-files). They are hands ops (`HandsOp`, tag `tool`) but **not model tools**: they're never in `HANDS_TOOLS` or `hands-tools.json`, the runner routes only those names to the guest, and it sends these ops itself, only to a guest whose `capabilities` (`HandsTarget.guest`) include **`file_transfer`**. A guest without it refuses them (`bad_request`). Fixtures: `request_FileGet.json`, `request_FilePut*.json`, `response_file_meta*.json`, `response_result_file_*.json`.
 
@@ -410,10 +410,10 @@ guest ─► ports{…}   (re-announced)
   - `tools/call` → one WebSocket to the sandbox gateway's `/hands` route with the agent's binding, which the gateway turns into a port-1025 connection, then send `HandsRequest{op: input + tool}`.
   - MCP cancellation, or an interrupted turn → `cancel` or close.
   - `call_id` = the MCP request ID or tool-use ID, which must be unique per agent.
-  - v2: stamp the guest's version (from `resolve`); retry `executed: false` refusals; fail silent calls; look up in-flight calls with `call_status` at brain start.
+  - Stamp the guest's version (from `resolve`) on each request. v2: retry `executed: false` refusals; fail silent calls; look up in-flight calls with `call_status` at brain start.
   - [File transfer](#file-transfer): send `FileGet`/`FilePut` only to a guest advertising `file_transfer`, and read and write `DATA` frames on those calls.
-- **nestd:** owns the port-1024 connection, `configure`, `resume`, `prepare_snapshot` and `thaw`. It relays `cli` requests and `ports`/`task_exited` events to the control plane. Epoch and slots come from SandboxDO.
-  - v2: checks the version range, passes the guest's version and capabilities to the gateway (and, through SandboxDO, to `resolve`), sends `flush` before every commit, and drains log-site counts into its metrics.
+- **nestd:** owns the port-1024 connection, `configure`, `resume`, `prepare_snapshot` and `thaw`. It relays `cli` requests and `ports`/`task_exited` events to the control plane, and passes the guest's version and capabilities to the gateway (and, through SandboxDO, to `resolve`). Epoch and slots come from SandboxDO.
+  - v2: checks the version range, sends `flush` before every commit, and drains log-site counts into its metrics.
 - **Gateway:** owns every port-1025 and port-10000 connection, one per client call or stream, and does the `Host` rewrite for previews. It checks only a connection's first client frame and passes later frames, `DATA` included, through unchanged ([gateway](../gateway/)).
 - **Control plane:**
   - `ports` → nestd emits a `port_opened` sandbox event for each newly listening port (closed ports aren't reported); the control plane logs it.

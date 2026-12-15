@@ -28,6 +28,6 @@ The protocol that carries a capability's rules to the live agents that read them
 | ReadEnd | `agent.ts:3083`–`3111` | yes | The sources are re-read after the await, and a change triggers another read. The push with `rulesChanged` happens in the step that stores the rules. |
 | Reset | `Deadlines.runDue` (`lib/reliable.ts`): the row is deleted only after the handler | yes | |
 | LoseWatch | none in the code | yes | It stands for any write the catalog made without a watch row, such as a rolled-back release's. |
-| Hourly | `prune` `agent.ts:3917` | yes | |
+| HourlyRead | `prune` `agent.ts:3917` | yes | |
 | OldDropDue | the previous AgentDO's alarm: no handler for `rules`, so the deadline is dropped (logged) | yes | After the roll-forward, the hourly read or a later nudge recovers it; `MC_agent_rollback` shows the hourly read is needed. |
 | RollForward | the constructor's `armNudges`, `catalog.ts:137` | yes | `RearmAlarm`. |

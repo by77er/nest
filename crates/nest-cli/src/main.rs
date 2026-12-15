@@ -1,7 +1,7 @@
 //! `nest`: one binary for
 //! - `nest hook [--sync]` — every Claude Code hook (host side; see docs/interfaces/host-internal/runner-hooks/);
 //! - `nest mcp` — the stdio MCP server Claude Code spawns (host side; runner-mcp/);
-//! - `nest notify|emit|ask|expose|unexpose|whoami` — commands for programs inside a sandbox,
+//! - `nest expose|unexpose|whoami` — commands for programs inside a sandbox,
 //!   relayed by the guest agent (docs/interfaces/host-guest/).
 
 mod guest_cli;

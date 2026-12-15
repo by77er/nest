@@ -21,6 +21,7 @@ Formal models, proofs and checkers of nest's protocols. Docs: [docs/verification
 - It runs each TLC configuration listed in `tla/*/expect.tsv` and checks its outcome: `holds`, or a violation of a named property. A model whose bug configuration stops failing is a red result too.
 - It builds the Lean project, refusing `sorry`, and runs the Stateright tests.
 - By default it runs only the configurations marked `ci`; `--all` runs every configuration, and some take more than 10 minutes.
+- `--only tla|lean|stateright` runs one tool, and `--only tla --spec <dir>` one spec directory. `TLC_WORKERS` sets TLC's workers (default `auto`).
 - TLC writes its state queue to `.tlc-states/`, which can reach gigabytes for the large configurations.
 
 CI wiring for the pilots is proposed in [dev/verification.md](../dev/verification.md).

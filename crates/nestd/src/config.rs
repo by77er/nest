@@ -115,7 +115,8 @@ fn default_cut_read_bytes_per_s() -> u64 {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiskCut {
-    /// A reflink cut where the sandboxes' filesystem has one (probed at start), else `read`.
+    /// Probed at start: the M3′ shadow cut where the sandboxes' filesystem supports it
+    /// (`storage::shadow_cut_works`), else a whole-disk reflink cut (M2), else `read`.
     #[default]
     Auto,
     /// Pause the VM while its disk is read (M1).

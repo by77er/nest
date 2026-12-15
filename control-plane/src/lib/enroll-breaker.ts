@@ -1,4 +1,4 @@
-// The enrolment circuit breaker (docs/compute/autoscaling/#enrolment-breaker): launches of an instance type
+// The enrolment circuit breaker (docs/compute/autoscaling/, "Enrolment breaker"): launches of an instance type
 // that keep ending `enroll_timeout` (a type without KVM makes a sandbox host shut down without enrolling)
 // stop being launched for a cool-down, instead of a launch every enrolment timeout for ever. Pure: FleetDO
 // stores the state per role (`kv enroll_breaker:<role>`) and applies each step in the step that decides

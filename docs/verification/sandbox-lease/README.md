@@ -4,9 +4,20 @@ The protocol between SandboxDO, FleetDO and nestd that decides which host runs a
 
 **Pilot:** [pilot/](pilot/), the TLA+ model checked with TLC.
 
-> **Status** (by reading `main`, 2026-11-02): B2, B3, B4, B6, B7 and B8 are fixed (§8, mostly #62). B1 and the epoch rollback are open, waiting on the owner's decision. STONITH waits for `terminated` (#63), which closes the double run on the control-plane side. Salvage is authorized against SandboxDO's full `epochs` table (#32), which doesn't change B1: the rolled-back epoch is the current one.
+> **Status** (by reading `main`; §2.1 and §2.2 cite functions, the rest `file:line` at `edf6829`; the [conformance pass](conformance/) has later lines):
+> - **Fixed:** B2, B3, B4, B6, B7 and B8 (§8, mostly #62). STONITH waits for `terminated` (#63), which closes the double run on the control-plane side.
+> - **Open:** B1 and the epoch rollback, waiting on the owner's decision. Salvage is authorized against SandboxDO's full `epochs` table (#32), which doesn't change B1: the rolled-back epoch is the current one. Also open: B5, and S3' (no runtime check of the highest leased epoch).
+> - **Bounded:** L1's Refused case. A refused placement is retried with backoff and then given up, visibly, until an operator places it (#191, [below](#conformance-bounded-retries-of-a-refused-placement-fixrefused-placement-2026-11-06)).
+> - **New since `edf6829`:**
+>   - the claim pins its restore source (`restore_pin`);
+>   - a new placement resets its slots in its own step and owes the rest (`afterPlaced`) to a `placed` deadline (#187);
+>   - a command result's follow-ups are owed until they've run (#187, §3);
+>   - `reassignments` replaced `reassign_queue`;
+>   - evictions also come from a host's `die` (idle, drained), a draining host's `suspended` report, and a placement that fits nowhere (2026-11-18);
+>   - a failed sandbox releases its lease after a grace (#192, [below](#policy-and-conformance-a-failed-sandbox-releases-its-lease-fixfailed-releases-host-2026-11-06));
+>   - the turn-checkpoint machine (not inventoried: it moves no lease).
 >
-> **Re-dated 2026-11-06** (`main` at `9fd147ff` plus #187): §2.1 and §2.2 cite functions (FleetDO's `file:line` moved everywhere; the [conformance pass](conformance/) has this head's lines). New since `edf6829`: the claim pins its restore source (`restore_pin`); a new placement resets its slots in its own step and owes the rest (`afterPlaced`) to a `placed` deadline (#187, the sweep's bug 3); a command result's follow-ups are owed until they've run (#187, bug 2, §3); `reassignments` replaced `reassign_queue`; evictions also come from a host's `die` (idle, drained) and a draining host's `suspended` report; the turn-checkpoint machine (not inventoried: it moves no lease). Still open: B1, B5, L1 "Refused" (a refused re-placement is never retried by SandboxDO, and from `leaseLost` retries every tick; #191 bounds both), S3' (no runtime check of the highest leased epoch). Models: [SandboxLease and SlotFollowups](../../../verification/tla/sandbox-lease/).
+> Models: [SandboxLease, SlotFollowups, PlacementRetry and FailedRelease](../../../verification/tla/sandbox-lease/).
 
 ## 1. Scope and actors
 
@@ -172,22 +183,7 @@ Notation: `SB` = SandboxDO info, `L` = FleetDO lease row, `I(h, e)` = incarnatio
 
 **Drop:** bindings and attach (keep only "epoch bump revokes"), policy and secrets, packing arithmetic (capacity is a boolean), tunnels, GC, agents beyond a `working` bit, idle suspend (keep suspend/resume as host actions for B5), timing values (replace by the ordering "self-fence before expiry" as an assumption toggle, and the 60 s marker staleness as a nondeterministic "stale" predicate).
 
-| Model action | Code |
-|---|---|
-| `Claim`, `PlaceReply`, `PlaceFail` | `claim`, `placeAnswered` in `control-plane/src/lib/sandbox-lease.ts`; the shell `SandboxDO.placeCurrentEpoch` |
-| `Grant` | `FleetDO.place` (`fleet.ts:1191-1260`) |
-| `Reconcile` | `reconcileAt`, `reconciled` (`lib/sandbox-lease.ts`); the shell `SandboxDO.reconcilePlacing` + `FleetDO.leaseOf` (`fleet.ts:1268-1275`) |
-| `Expire`, `Terminate`, `Ec2Dead` | `tick`, `expireHost`, `pollStonith`, `confirmHostDead` (`fleet.ts:1304-1332`, `1749-1842`) |
-| `StonithFence`, `FenceResult` | `ensureStonithFence`, `onCommandResult` (`fleet.ts:1805-1825`, `1099-1121`) |
-| `Enqueue`, `Reassign`, `LeaseLost` | `queueReassign`, `processReassign` (`fleet.ts:1845-1873`); `leaseLost` (`lib/sandbox-lease.ts`) |
-| `Hello` | `onHello`, `reconcileSandboxes`, `dropUnreported` (`fleet.ts:729-844`) |
-| `Heartbeat`, `Revoke` | `onHeartbeat` (`fleet.ts:941-956`), nestd `Revoked` (`host.rs:812-819`) |
-| `HostCreate`, `HostFence`, `SelfFence`, `Salvage`, `Retire`, `HostDestroy`, `HostCrash` | `host.rs:1404-1491`, `1097-1160`, `1056-1094`, `1170-1221`, `1825-1846`, `395-488` |
-| `Commit` | `decideCommit` (`lib/sandbox-lease.ts`); shell `SandboxDO.commit` |
-| `Evict` | `evict`, `processEvictions` (`fleet.ts:1561-1589`); `evicted` (`lib/sandbox-lease.ts`) |
-| `Destroy`, `Retry` | `destroyed`, `failedHolder` + `retried` (`lib/sandbox-lease.ts`); shells `SandboxDO.destroy`, `retryPlacement` |
-| `Report`, `CreateFailed`, alarm `place` | `reported`, `createFailed`, `placeWanted` (`lib/sandbox-lease.ts`); every host-event guard is `holds`, every finality check `gone` |
-| `ReapStale` | `fleet.ts:890-912` |
+The pilot's spec names its actions differently from this sketch; each action's code, guards and verdict are in the [conformance pass](conformance/#sandboxleasetla).
 
 **Invariants worth checking now, in code or tests:**
 - Runtime: in `FleetDO.place`, log an error if `req.epoch ≤` the highest epoch this cell ever leased for the sandbox (needs a column; detects S3' failures).

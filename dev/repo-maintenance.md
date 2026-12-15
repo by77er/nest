@@ -60,11 +60,11 @@ Agents change the code, so the checks on their changes must be the repo's, enfor
 
 CI and the reviewer catch mistakes; they're no defense against a worker that's been prompt-injected, since an injected diff can try to persuade its reviewer too. Auto-merge is safe only while nothing from outside reaches the repo's workers:
 
-- **The repo is private,** so issues and comments come from me and the agents.
+- **Only my words reach the agents from GitHub.** This repo is public ([github.md](github.md#repo-settings)), so anyone can open an issue or comment; the projects app takes in only my issues by default (its `issues_from` setting, [triage](../projects/README.md#triage)) and passes a worker only my PR comments ([PR comments](../projects/README.md#pr-comments)).
 - **Workers have no `web`,** and the repo sandbox's egress allows only GitHub (through the binding) and the package registries the build uses.
 - **New dependencies need me** (manifests and lockfiles are `CODEOWNERS` paths), so workers read only code already in the build.
 
-For a repo where any of these fails (it's public, or its workers need `web`), its PRs should wait for me. **Open question:** taint is one bit, and hands output sets it for every worker, so it can't separate a PR built from outside content. Recording a taint *source* (hands, web, hook) per session would let exactly those PRs wait for me.
+For a repo where any of these fails (outsiders' issues or comments reach its agents, or its workers need `web`), its PRs should wait for me. **The built variant doesn't meet the second:** the projects app's workers launch with `WebSearch` and `WebFetch` (`BUILTIN_TOOLS` in `projects/src/catalog.ts`), and its taint mark gates nothing. **Open question:** taint is one bit, and hands output sets it for every worker, so it can't separate a PR built from outside content. Recording a taint *source* (hands, web, hook) per session would let exactly those PRs wait for me.
 
 ## The `reviewer` template
 

@@ -2,7 +2,6 @@
 
 > **Implemented contract.** `--tools` is the template's `launch.builtin_tools` as given; the seeded `worker` template leaves out `Agent` and `TodoWrite`, as the design does ([CatalogDO](../../../control-plane/durable-objects/catalog/)). The design adds `--system-prompt-snapshot off`, the budget flags and `DISABLE_UPDATES=1`, and checks a [pinned version](#version); see [pending contract changes](../../README.md#pending-contract-changes).
 
-
 Unmodified Claude Code, documented flags only. Reference artifacts in `protocol/claude-code/`; builders in `nest_protocol::host::claude` (golden-tested).
 
 ## Command line

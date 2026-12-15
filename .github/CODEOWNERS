@@ -1,5 +1,5 @@
 # Changes to these paths need the owner's review before they merge; everything
-# else can merge on green CI plus the reviewer agent's `nest/review` check.
+# else can merge on green CI plus the reviewer agent's `nest-projects/review` check.
 # They are the paths whose changes could weaken nest's guardrails or the gates
 # on this repo. See dev/github.md.
 

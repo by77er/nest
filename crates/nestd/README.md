@@ -81,7 +81,7 @@ Development without a control plane: `"enrollment": {"type": "static", "host": "
     - **CLI and task frames during the resume handshake are routed**
   - Firecracker: API request bodies, HTTP over a unix socket, **jailed paths and jailer argv**
   - enrollment against a mock IMDS and Worker, **using the `rsa2048` signature**
-- **`net::tests::netns_redirect_reaches_listener`** re-executes itself under `unshare --user --map-root-user --net`. The traffic from a "guest" netns to an arbitrary IP on `:443` is redirected to the gateway listener, and `:22` is dropped.
+- **`net::tests::netns_redirect_reaches_listener`** re-executes itself under `unshare --user --map-root-user --net`. The traffic from a "guest" netns to an arbitrary IP on `:443` is redirected to the listener on the netns gateway address (172.16.0.1), and `:22` is dropped.
 - **`tests/fleet.rs`** plays FleetDO frame by frame over a real WebSocket against the fleet link (the shell around `nestd_core::fleet`): the hello and resend after the peer's baseline, command forwarding and ack-after-results, re-forwarding at a reconnect, retryable errors and token rotation, heartbeat keys and lease renewal, the liveness drop, a foreign protocol version, offline shedding, and **a batch that overtakes a lower one makes the host reconnect**. The core's own step-level tests, its model checks, Kani proofs and mutation testing are in `crates/nestd-core` and `verification/nestd/` (`docs/verification/nestd/`).
 - **`tests/host.rs`** uses a mock FleetDO that accepts reconnects and can simulate a partition, a fake driver whose guest sits behind the vsock emulator, and fake runner and proxy. The mock grants a 60 s lease, so load never self-fences a test (a loaded CI runner did, with the 500 ms one), except to the four tests about a lapse (`mock_fleet_lapsing`, `start_host_lapsing`); like FleetDO, it closes the connection on a failed or out-of-order events batch:
   - `host_lifecycle_commit_and_self_fence`:
@@ -108,10 +108,10 @@ Development without a control plane: `"enrollment": {"type": "static", "host": "
 
 ## Not implemented yet (TODO)
 
-- **The reflink cut and the extent diff** (M2, M3 in [disk](../../docs/sandbox/state/disk/)). A checkpoint pauses the VM while it reads a changed disk (uploads and the answer come after the resume; an unchanged disk isn't read). The ublk lazy disk is for restores only, later.
+- **The extent diff** (M3 in [disk](../../docs/sandbox/state/disk/); M2's reflink cut and M3′'s shadow cut are built). The ublk lazy disk is for restores only, later.
 - **UFFD memory restore.** Restores from `checkpoint` generations cold-boot from the disk.
 - **S3 Inventory** for the GC sweep (it lists object versions), and generation retention (every generation is a GC root).
-- **Gateway features** beyond hands (`docs/sandbox/gateway/`): `port_expose` is recorded only; nothing on the host uses ingress port 10000 yet: no terminal attach, no `nest port-forward`. (Built: the gateway and `gateway.sock`, and cloudflared as nestd's child when configured, with its `/ready` polled so the fleet hello and `tunnel_state` events say whether the tunnel is `none`, `connecting` or `connected`.)
+- **Gateway features** beyond hands (`docs/sandbox/gateway/`): `port_expose` is recorded only; nothing on the host uses ingress port 10000 yet: no terminal attach, no `nest port-forward`.
 - **Live forks.** They're disk-only.
 - **Firecracker** runs on EC2 sandbox hosts with nested virtualization and is verified there end to end ([driver](../../docs/sandbox/drivers/firecracker/)); this dev environment has no `/dev/kvm`, so locally the driver is unit-tested only.
 - **The jailer's chroot hard-links** require the disk and kernel on the same filesystem as the chroot base.

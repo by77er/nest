@@ -40,7 +40,7 @@ With the var `MCP_TEST_OAUTH=1` the Worker is also its own authorization server 
 
 ## Tools
 
-All take exactly the listed arguments (`additionalProperties: false`) and state all three hints.
+All take exactly the listed arguments (`additionalProperties: false`) and state every hint (`openWorldHint` is false for all).
 
 | Tool | Args | `readOnlyHint` / `idempotentHint` / `destructiveHint` | Answers |
 |---|---|---|---|

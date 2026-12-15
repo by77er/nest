@@ -1,6 +1,6 @@
 # Claude Code reference artifacts
 
-Used by `nest_protocol::host` tests and the agent runner. Spec: `docs/interfaces/host-internal/runner-claude/`.
+Used by `nest_protocol::host` tests and the agent runner. Spec: [runner-claude](../../docs/interfaces/host-internal/runner-claude/).
 
 | File | What |
 |---|---|

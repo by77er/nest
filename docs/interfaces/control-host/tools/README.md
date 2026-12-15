@@ -2,7 +2,7 @@
 
 > **Implemented contract.** For the designed catalog, see [agents/tools/](../../../agents/tools/) and [pending contract changes](../../README.md#pending-contract-changes).
 
-**Canonical catalog:** [`protocol/schemas/control/platform-tools.json`](../../../../protocol/schemas/control/platform-tools.json), a list of `ToolDef{name, description, input_schema, requires_approval}`: each tool's arguments and the text the model sees are there, not restated here. The control plane's tool registry and nest-mcp's `tools/list` both come from this file. Every input schema is an object schema with `additionalProperties: false`. Hands tools (`Bash`, `Read`, …) belong to the [host ↔ guest](../../host-guest/) boundary, not this catalog.
+**Canonical catalog:** [`protocol/schemas/control/platform-tools.json`](../../../../protocol/schemas/control/platform-tools.json), a list of `ToolDef{name, description, input_schema, requires_approval}`: each tool's arguments and the text the model sees are there, not restated here. The control plane's tool registry is this file; AgentDO sends an agent's entries in `tools_list`, which `nest mcp` serves as `tools/list`. Every input schema is an object schema with `additionalProperties: false`. Hands tools (`Bash`, `Read`, …) belong to the [host ↔ guest](../../host-guest/) boundary, not this catalog.
 
 - **What an agent gets** is its expanded spec's tools ([CatalogDO](../../../control-plane/durable-objects/catalog/)), plus `exit`, which every agent has and no spec gates.
 - **`roles`:** `tools_list` still sends `roles: []` on each definition for one release, since runners of the previous release require the field; the catalog itself has none.

@@ -1,10 +1,15 @@
 # SandboxLease (TLA+)
 
-A model of the sandbox placement / lease / epoch / fencing / STONITH / salvage / commit protocol as main implements it (edf6829): one sandbox, one FleetDO, two hosts. `SandboxLease.tla` maps each action to code in its header; constants switch each modelled fix or mutation on. The code as refactored (refactor/all) is main with `FixDestroy` (as built: destroyed before any await, FleetDO told first and refusing to place it, a late grant discarded), `FixStonithFence` and `FixQueue` on, and neither `StonithClear` nor a fence result reactivating a host whose instance FleetDO is terminating. Since then STONITH waits for `terminated` (`ShuttingDownIsDead = FALSE`, set in the MCFixed and MCLive configurations). The report is in [docs/verification/sandbox-lease/pilot/](../../../docs/verification/sandbox-lease/pilot/).
+A model of the sandbox placement / lease / epoch / fencing / STONITH / salvage / commit protocol: one sandbox, one FleetDO, two hosts. `SandboxLease.tla` maps each action to the code at `edf6829` in its header; constants switch each modelled fix or mutation on. The report is in [docs/verification/sandbox-lease/pilot/](../../../docs/verification/sandbox-lease/pilot/).
+
+- **The code at `edf6829`:** each switch's value there is given first in the header.
+- **The code as built:** `FixDestroy`, `FixStonithFence` and `FixQueue` on, `ShuttingDownIsDead = FALSE` (STONITH waits for `terminated`), and the rest as at `edf6829`. The `MCFixed*` and `MCLive` configurations turn every fix on, with `ShuttingDownIsDead = FALSE`.
+  - `FixDestroy` as built: destroyed before any await, FleetDO told first and refusing to place it, a late grant discarded.
+  - Neither `StonithClear` nor a fence result reactivates a host whose instance FleetDO is terminating.
 
 ## Running
 
-Each configuration is one TLC run. Put the states directory on disk, not tmpfs: the larger runs write several GB.
+`verification/run.sh --only tla --spec sandbox-lease` runs the four modules' `ci` configurations. By hand, each configuration is one TLC run. Put the states directory on disk, not tmpfs: the larger runs write several GB.
 
 ```
 java -XX:+UseParallelGC -Xmx6g -cp tla2tools.jar tlc2.TLC -workers 8 \

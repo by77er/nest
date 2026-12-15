@@ -24,15 +24,16 @@
 | `NO_ADOPT` | 82396b3: the runner never adopts; a registered brain is ended and the new start registers after it |
 | `OLD_HOST` | `NoHost`, or a host running the previous release: seeded with a live brain, drained on sight, never started on, released only on loss, wedged at the 15 min cap (`ROldCap`, 36b60d5) |
 | `WAIT`, `TOMBSTONE`, `F`/`E` | mutations |
+| `ACK_DELAY` | a delayed ack (the `ackAge` machinery) |
 | `ALLOW_*`, `MaxFaults` | which faults, and how many |
 
-`expect.tsv` lists every config with its expected outcome and whether it is `ci` (under ~3 min with 4-8 workers) or `full`; `verification/run.sh` reads it and fetches the pinned TLC v1.7.4 into `verification/.tools/`. Every `ci` line was run with v1.7.4 and gave the expected result:
+`expect.tsv` lists every config with its expected outcome and whether it is `ci` (under ~3 min with 4-8 workers) or `full`. `verification/run.sh --only tla --spec agent-brain` runs the `ci` lines with the pinned TLC v1.7.4 (in `verification/.tools/`). Every `ci` line was run with v1.7.4 and gave the expected result. One config by hand:
 
 ```
 java -XX:+UseParallelGC -Xmx4g -cp verification/.tools/tla2tools-1.7.4.jar tlc2.TLC -workers 4 -metadir <dir> -config <cfg> AgentBrain.tla
 ```
 
-v1.7.4 writes no trace spec by default and rejects `-noGenerateSpecTE`; the 2026.10.24 nightly needs that flag to avoid writing `AgentBrain_TTrace_*.tla` next to the spec. For a liveness violation, v1.7.4 prints `Temporal properties were violated.` without naming the property, so match that line for the `violates:Stable*` configs.
+For a liveness violation, v1.7.4 prints `Temporal properties were violated.` without naming the property, so `run.sh` matches that line for the `violates:Stable*` configs.
 
 Liveness is checked as `StableTurnsDrain` / `StableNoWedge`: L under the premise that lease lapses eventually stop. A lapse with no fault behind it (a host merely slow to heartbeat) is free in the model, so plain `TurnsDrain` fails on a host that lapses and expires forever.
 
@@ -40,4 +41,4 @@ Bounds used by the `MC_e2_*`, `MC_built_*`, `MC_n1_*`, `MC_nr_*` and `MC_old_*` 
 
 Families: `MC_tip_*` = 65bf6ef; `MC_rec_*` = the record design with one fix off; `MC_e2_*` = fully amended (A1-A6); `MC_built_*` = a model variant with an unguarded host-loss release (no epoch bound, no re-check: not the code, which has both guards); `MC_nr_*` = the current design, 82396b3 / main (no re-issue, never adopt, N1 fixed, host loss epoch-bounded and re-checked); `MC_c6` = the current design with both host-loss guards off; `MC_old_*` = the current design with a previous-release host; `MC_e3_*` = the current design at epochs ≤ 3.
 
-Not confirmed to completion (marked in `expect.tsv`): `MC_nr_drain` (no violation through BFS depth ~40, 72.2M states); the `MC_e3_*` sweep and the two single-guard configs (no violation through depth ~34-44); `MC_nr_live` and `MC_old_live` (no violation in the explored part); and `MC_nr_live_crash` / `_lost`, which haven't been run.
+Not confirmed to completion (marked in `expect.tsv`): `MC_nr_drain` (no violation through BFS depth ~40, 72.2M states); the `MC_e3_*` sweep and the two single-guard configs (no violation through depth ~34-44); `MC_nr_live` and `MC_old_live` (no violation in the explored part); `MC_nr_live_crash` / `_lost`, which haven't been run; and `MC_nr_restart_split_live2` (didn't finish in 25 min with 4 workers).
