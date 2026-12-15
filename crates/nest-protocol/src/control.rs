@@ -460,9 +460,9 @@ pub enum CommitOutcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandsBinding {
     pub sandbox: SandboxId,
-    /// Deprecated, for one release: the control plane still sends a copy of
-    /// [`AgentStart::epoch`] here, because runners of the previous release take their session
-    /// epoch from it (and require the field). Current runners use it only when `epoch` is absent.
+    /// Deprecated: a copy of [`AgentStart::epoch`] that earlier control planes sent for runners
+    /// that took their session epoch from it. The control plane no longer sends it; runners use
+    /// it only when `epoch` is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<Epoch>,
 }

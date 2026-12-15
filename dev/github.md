@@ -9,6 +9,7 @@ One App, owned by me and installed only on `by77er/nest`.
 | Repository permission | Why |
 |---|---|
 | Contents: read and write | Push branches |
+| Administration: read and write | The projects app pins its review check in `main`'s branch protection when it attaches the repo, and writes its merge settings |
 | Pull requests: read and write | Open PRs, comment, enable auto-merge |
 | Issues: read and write | Pick up and file work |
 | Checks: read and write | Read CI; post the `nest-projects/review` check |
@@ -18,10 +19,10 @@ One App, owned by me and installed only on `by77er/nest`.
 | Metadata: read | Required |
 
 - **Webhook:** the App's one webhook points at the coordination integration that delivers GitHub events to agents ([principle 9](../docs/README.md#principles); the projects app's `/hooks/github` consumes it, unverified from GitHub's side), with the secret shown to me once. Events: `pull_request`, `pull_request_review`, `pull_request_review_comment`, `pull_request_review_thread`, `issues`, `issue_comment`, `check_run`. Designed, not yet subscribed: `check_suite`, `workflow_run`, `push`, `deployment_status`. It covers every repo the App is installed on, so no per-repo webhook permission is needed.
-- **No Administration permission:** the App can't change branch protection, environments or secrets.
+- **Administration is for the projects app's own calls** (`attach` and `repoSettings` in `projects/src/github.ts`), never minted for a sandbox: a worker's token has `contents` and `pull_requests` (and `workflows` when the project turns it on), the others' only read ([the sandboxes' GitHub access](../projects/README.md#the-sandboxes-github-access)). So the App can change branch protection (and, per GitHub, repository settings such as environments; unverified here); no sandbox's token can. The App has no Secrets permission: it can't read or change Actions secrets.
 - **Commits** are authored as the App's bot user, so history shows which changes agents made.
 
-**Bindings** (the app narrows each token to these):
+**Bindings** (designed; today the projects app gives each sandbox one token, `gh_push` for workers and `gh_read` for the rest, [the sandboxes' GitHub access](../projects/README.md#the-sandboxes-github-access)). The app narrows each token to these:
 
 | Binding | Used by | Permissions |
 |---|---|---|
@@ -53,6 +54,6 @@ One App, owned by me and installed only on `by77er/nest`.
   - the authority checks (`control-plane/src/authz/`);
   - nest-proxy, the runner, and Claude Code's launch config and managed settings;
   - sandbox networking and drivers;
-  - `docs/security/` and `dev/`.
+  - cloud infrastructure (`deploy/`), `docs/security/` and `dev/`.
 - **"Low-risk" isn't "can't leak":** any control-plane module runs with every binding, and host code runs as root. Agent review is enough there only because nothing from outside reaches this repo's workers (see [why auto-merge is safe enough](repo-maintenance.md#why-auto-merge-is-safe-enough)). CI, the health window and rollback cover honest mistakes.
 - **Widening:** I move paths out of `CODEOWNERS` as trust grows, and that change itself needs me.

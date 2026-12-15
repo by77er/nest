@@ -108,7 +108,7 @@ The setup agent creates these itself, so none are needed from me:
 - **`AWS_IDENTITY_CERT_PEM`:** AWS's public certificate for verifying instance identity documents, from AWS's docs.
 - **Cloud resources:** the R2 bucket `nest-control`, the cell's S3 bucket with its gateway endpoint, the security groups (one per host kind), the launch templates (sandbox hosts and brain hosts), the IAM pieces and KMS key above, and, per sandbox host, its tunnel and DNS record.
 - **The binding key:** the per-cell key bindings are signed with, generated and held by BrokerDO (`binding_key:<cell>`), which signs each binding for SandboxDO; FleetDO pushes its public key to each sandbox host's gateway ([gateway](../sandbox/gateway/)).
-- **Images:** the guest kernel and root filesystem, and the one host AMI for both kinds from the cell's Image Builder pipeline, with its per-kind bootstrap (Amazon Linux 2023, kernel 6.18, Firecracker from the 1.17 line pinned by digest, the pinned Claude Code baseline); see [provisioning](../compute/provisioning/).
+- **Images:** the guest kernel and root filesystem, and the one host AMI for both kinds from the cell's Image Builder pipeline, with its per-kind bootstrap (Amazon Linux 2023, kernel 6.18, Firecracker v1.17.0 pinned by version and checksum, the pinned Claude Code baseline); see [provisioning](../compute/provisioning/).
 - **Enrollment tokens** for hosts outside AWS.
 
 ## Cost while testing
@@ -126,6 +126,6 @@ The setup agent creates these itself, so none are needed from me:
 
 - **Claude:** revoke the setup token(s). Where tokens are revoked isn't in the public docs (unverified); stage 1 checks it.
 - **Cloudflare:** delete the API tokens; `wrangler delete` removes the Worker.
-- **GitHub:** nest holds no GitHub credential of its own; revoke any `github_user` token a release before used (`DELETE /v1/admin/secrets/github_user` removes nest's copy). An app's GitHub App is that app's to delete.
+- **GitHub:** nest holds no GitHub credential of its own; revoke any `github_user` token releases before 2026-11-15 used (`DELETE /v1/admin/secrets/github_user` removes nest's copy). An app's GitHub App is that app's to delete.
 - **AWS:** terminate every instance tagged `nest=true`, delete the stacks or resources, schedule the root CA key's deletion in KMS, and deactivate the `nest-provisioner` key. Closing a dedicated account removes everything.
 - **Environment settings:** remove the variables.

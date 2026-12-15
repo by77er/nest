@@ -1,18 +1,20 @@
 # nest dashboard
 
-A read-only page of what is live in one cell: agents with a brain (template, state, lifecycle,
-activity, current turn, brain host and phase, bound sandbox; an agent without a brain is not
-listed), sandboxes and the host each runs on (a sandbox suspended to S3 is counted, not listed),
-live hosts with their residents, the sandbox templates, and what is left lying around (dormant
-sandboxes and when their TTL takes them, sandboxes held by agents nobody uses, quiet agents). History (retired hosts, launches) and
-AMIs stay off it. Vite + React, served by its own Worker (`src/worker.ts`), which proxies exactly
-two routes of the control plane's admin API (`GET /v1/admin/fleet`, `GET /v1/admin/images`) with the
-admin token it holds as a secret, answers `/api/agents` by reading `GET /v1/agents/:agent` for
-each agent the fleet view lists (`src/agents.ts`: at most 100, 4 at a time, narrowed to the page's
-fields, an unreadable one a row with its error), and answers `/api/lifetimes` by following
-`GET /v1/admin/lifetimes` page by page (`src/lifetimes.ts`: at most 20 pages, merged). Nothing is
-shared with the control plane but that API; the page refreshes every 10 s (the lifetimes view, every 60 s), only
-while the tab is visible.
+A read-only page of what is live in one cell: agents with a brain, sandboxes and their hosts, live
+hosts with their residents, the sandbox templates, and what is left lying around. History (retired
+hosts, launches) and AMIs stay off it. What the page shows is [below](#the-page); the design is
+[docs/control-plane/dashboard/](../docs/control-plane/dashboard/README.md).
+
+It is Vite + React, served by its own Worker (`src/worker.ts`), which holds the admin token as a
+secret and reaches nothing else of the control plane:
+- it proxies exactly two admin routes, `GET /v1/admin/fleet` and `GET /v1/admin/images`;
+- it answers `/api/agents` by reading `GET /v1/agents/:agent` for each agent the fleet view lists
+  (`src/agents.ts`: at most 100, 4 at a time, narrowed to the page's fields, an unreadable one a
+  row with its error);
+- it answers `/api/lifetimes` by following `GET /v1/admin/lifetimes` page by page
+  (`src/lifetimes.ts`: at most 20 pages, merged).
+
+The page refreshes every 10 s (the lifetimes view, every 60 s), only while the tab is visible.
 
 ## The page
 
@@ -31,7 +33,8 @@ One page, no router, built on the `nest-ui-design` skill (`.claude/skills/nest-u
      wedged brain on one, an agent errored or unreadable or with a condemned brain, a sandbox failed or
      fenced (on a host or off any), one whose SandboxDO did not answer, and what the lifetimes view
      marks destroyed, gone or unreadable;
-   - warnings: a host active but disconnected or with its tunnel not up, an agent waiting for
+   - warnings: a host active but disconnected or with its tunnel not up, an instance type whose
+     launches its enrolment breaker paused, an agent waiting for
      permission or input, stalled or parked on quota, and what is left lying around: held, dormant
      (with when its TTL takes it) and unknown sandboxes, quiet and stuck-ending agents.
 4. **Detail**, one section each: agents (template, state, lifecycle, activity, turn, brain host, phase
@@ -62,7 +65,7 @@ npm run typecheck && npm test && npm run build
 ```
 
 Deployed by `.github/workflows/deploy-dashboard.yml` on every push to `main` that touches this
-directory, to `dash-nest.bitcru.sh` (a Workers custom domain; `workers.dev` and preview URLs off).
+directory or the view contract (`protocol/admin/`), to `dash-nest.bitcru.sh` (a Workers custom domain; `workers.dev` and preview URLs off).
 Cloudflare Access in front of that hostname, an Allow policy for the owner's login, is managed by
 the `edge` inframe stack (`deploy/lean/Edge/`). The Worker does not rely on it alone: every request
 must carry a valid Access token for the dashboard's application (`Cf-Access-Jwt-Assertion`, checked
@@ -79,4 +82,4 @@ import from `protocol/` is type-only.
 `fixtures/admin.ts` holds responses recorded from the control plane's test pool and must satisfy
 those types (`npm run typecheck`): re-record it when `fleetView`, `images` or `lifetimes` change. Its `agent`,
 a recorded `GET /v1/agents/:agent`, is outside the view contract and holds only the names and types
-of the fields `src/agents.ts` reads. Design: [docs/control-plane/dashboard/](../docs/control-plane/dashboard/README.md).
+of the fields `src/agents.ts` reads.

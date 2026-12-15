@@ -7,7 +7,7 @@ The owner's request (2026-11-18): keep Claude Code, Firecracker, and the kernels
 ## Who runs it, and when
 
 **Weekly.** Either:
-- **the project's manager,** on a timer of its own (nest's timers are one-shot: each run sets the next; a replaced manager loses them, so the routine is the steadier choice); or
+- **the project's manager,** on a repeating timer of its own (a replaced manager loses it, so the routine is the steadier choice); or
 - **a routine of the projects app** ([routines](../projects/README.md#routines)): kind `custom`, a weekly timer, instructions `Follow dev/upkeep.md.` (the owner's prompt is what makes the repo's text instructions here; `/dev/` is a `CODEOWNERS` path), a 30-minute budget, proposals to the board as drafts. A run reads the repo and the web (`WebFetch`, `WebSearch`), proposes at most 5 tasks and never pushes. **Drafts, not triage:** a run's tools (`list_tasks`) see the board but not the triage queue, so with proposals in triage the next run can't see what the last one proposed and would propose it again.
 
 Whoever runs it follows [the check](#the-check) as written. A change to a rule below is a PR to this file.

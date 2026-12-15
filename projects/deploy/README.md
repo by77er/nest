@@ -23,7 +23,11 @@ inframe provider generate cloudflare --frontend lean --schema-json cloudflare-sc
 inframe test --stack projects      # proofs and policies; plan and apply also run them
 ```
 
-**Applied by CI:** `.github/workflows/deploy-projects-infra.yml` runs on a push to `main` that touches `projects/deploy/` (or by hand), apart from nest's deploy. It tests, plans and applies the stack, with the `production` environment's `CLOUDFLARE_ACCESS_API_TOKEN` (Account › Access: Apps and Policies › Edit) and nest's deploy role for the state; it skips the plan and apply with a notice without the token. The plan's summary and `projects_aud` go in the run summary. CI's `infra` job runs `inframe test --stack projects` on every pull request that touches this directory ([dev/ci.md](../../dev/ci.md)).
+**Applied by CI:** `.github/workflows/deploy-projects-infra.yml` runs on a push to `main` that touches `projects/deploy/` (or by hand), apart from nest's deploy.
+- It tests, plans and applies the stack, with the `production` environment's `CLOUDFLARE_ACCESS_API_TOKEN` (Account › Access: Apps and Policies › Edit) and nest's deploy role for the state.
+- Without the token it skips the plan and apply with a notice.
+- The plan's summary and `projects_aud` go in the run summary.
+- CI's `infra` job runs `inframe test --stack projects` on every pull request that touches this directory ([dev/ci.md](../../dev/ci.md)).
 
 **By hand** (the owner's), with the same token in `CLOUDFLARE_API_TOKEN` and AWS credentials that can write the state:
 

@@ -61,7 +61,7 @@ pub struct GuestDecode {
 }
 
 /// Push `chunks` into one [`Decoder`] and pop frames after each push until it needs more bytes,
-/// as nestd's guest session (crates/nestd/src/guest.rs `read_frame` and the steady-state loop)
+/// as nestd's guest session (crates/nestd/src/guest.rs `FramedReader` and the steady-state loop)
 /// and nest-gateway's guest pipe (crates/nest-gateway/src/server.rs) do. The first error ends the
 /// stream, as it ends the connection there.
 pub fn guest_decode(chunks: &[&[u8]]) -> GuestDecode {
@@ -102,7 +102,7 @@ pub fn check_guest_stream(ctl: u8, stream: &[u8]) {
 }
 
 /// A JSON payload as nestd reads it from the control channel (`serde_json::from_slice::<ControlFrame>`
-/// in guest.rs `read_frame` and `Task::on_frame`). A frame that parses must re-encode through
+/// in guest.rs `FramedReader` and `Task::on_frame`). A frame that parses must re-encode through
 /// `frame::encode_json` (which `expect`s serialization) and decode back to the same value.
 pub fn check_control_json(payload: &[u8]) {
     let Ok(cf) = serde_json::from_slice::<ControlFrame>(payload) else { return };

@@ -7,9 +7,9 @@ nest is two systems with one seam between them:
 
 Neither system knows where the other runs. A brain reaches a sandbox only through the seam, by hostname and binding, over the network. Nothing durable lives on a host; hosts can vanish at any time.
 
-> **Microkernel (decided 2026-11-02):** coordination is not the platform's. Shared logs, boards and messaging are external apps that agents reach over MCP and that drive agents through the public API as [API clients](../control-plane/api/clients/) ([principle 9](../README.md#principles)); the kernel keeps sandboxes, agents (spawning, ownership, lifecycle), the credential broker, egress policy, MCP tool attachment, approvals, and scoped API clients with labels and events to the owner.
+> **Microkernel (decided 2026-11-02):** coordination is not the platform's. Shared logs, boards and messaging are external apps that agents reach over MCP and that drive agents through the public API as [API clients](../control-plane/api/clients/); what the kernel keeps is [principle 9](../README.md#principles).
 
-> This is the design. **Built:** the gateway, bindings and per-host tunnels (verified on AWS on 2026-10-23, with Access in front on 2026-10-24: spike item 13); brain hosts, so every brain starts on a brain host, never on a sandbox host, and reaches the guest only through its gateway (on AWS since 2026-10-29); templates and capabilities as data in CatalogDO, with nothing deciding on an agent role; spawning and lifetimes; transcript grants; agent timers; remote MCP and brokered capabilities; API clients with webhook events and live traces. **Not built:** grants beyond transcript grants, taint beyond a conservative stand-in, `wake_at`, memory snapshots, the hands journal's `call_status` and the 30 s silence rule, the pause tier, fork and archive, the gateway's terminal and ingress routes, the 60 s dirty-disk commit, runtime metrics and desired host versions. `control-plane/README.md` lists the gaps.
+> This is the design. What is built and what isn't is in the [status](../README.md) and each component's doc; the tables below mark what is designed. `control-plane/README.md` lists the control plane's gaps.
 
 ## At a glance
 
@@ -22,7 +22,7 @@ Neither system knows where the other runs. A brain reaches a sandbox only throug
 │ Durable Objects, one writer per entity:                                              │
 │  FleetDO (per cell) · SandboxDO · AgentDO · BrokerDO · CatalogDO ·                   │
 │  McpConnectorDO · ClientDO                                                           │
-│ R2: session transcripts · audit                                                      │
+│ R2: session transcripts · sandbox files · audit                                      │
 └────────────▲──────────────────────────────────────────────────▲──────────────────────┘
              │ WebSockets that hosts dial out:                  │
              │ fleet channel per host · session per brain       │ fleet channel per host
@@ -45,7 +45,7 @@ Neither system knows where the other runs. A brain reaches a sandbox only throug
 | **Worker** | Cloudflare | HTTP API (operator and API clients), the MCP OAuth callback, signed blob URLs. Stateless; routes to DOs. | [control-plane/api/](../control-plane/api/) |
 | **FleetDO** | Cloudflare, one per cell | Hosts of both kinds, enrollment, leases, placement and autoscaling, STONITH, ordered command delivery, the tunnel and DNS record per sandbox host, the binding public keys pushed to gateways; three desired versions per cell (designed) | [fleet/](../control-plane/durable-objects/fleet/) |
 | **SandboxDO** | Cloudflare, one per sandbox | Epoch, generation head (compare-and-set commits), egress policy, attached clients; issues bindings and answers `resolve` | [sandbox/](../control-plane/durable-objects/sandbox/) |
-| **AgentDO** | Cloudflare, one per agent | Spawn spec (capabilities, grants; budget designed), owner, turn queue and inbox, session stream, taint, open asks, timers (one-shot or repeating), tool relay (MCP client, brokered actions), the agent epoch, brain placement, its client's event outbox | [agent/](../control-plane/durable-objects/agent/) |
+| **AgentDO** | Cloudflare, one per agent | Spawn spec (capabilities, grants; budget designed), owner, turn queue and inbox, session stream, taint, open asks, timers (one-shot or repeating), tool relay (MCP client, brokered actions), sandbox files, the agent epoch, brain placement, its client's event outbox | [agent/](../control-plane/durable-objects/agent/) |
 | **BrokerDO** | Cloudflare, one | The only DO that stores secret values, apart from each API client's webhook signing secret (in its ClientDO): setup tokens, injection secrets, capability credentials, the Access service token. Platform keys (per-cell AWS credentials, the host-token secret, the admin token, the Cloudflare Tunnel API token; operator-token hashes and the revocation counter are designed) are Worker secrets; the proxy root CA key is in the cell's AWS KMS key | [broker/](../control-plane/durable-objects/broker/) |
 | **CatalogDO** | Cloudflare, one | Templates and capabilities, as data I edit; expands spawn specs | [catalog/](../control-plane/durable-objects/catalog/) |
 | **McpConnectorDO** | Cloudflare, one per remote MCP server, credential and API client namespace | The server's shared tool list, `list_changed`, admission | [mcp-connector/](../control-plane/durable-objects/mcp-connector/) |
@@ -100,6 +100,7 @@ Details: [sandbox/fencing/](../sandbox/fencing/), [sandbox/gateway/](../sandbox/
 |---|---|---|
 | Entity metadata: leases, epochs, agent epochs, generation heads, spawn specs, grants, taint, turns, tunnel ids per sandbox host, the three desired versions per cell (designed) | DO SQLite | The entity's own DO |
 | Session transcripts | DO SQLite until flushed, then R2 | AgentDO |
+| Sandbox files (an app's uploads, an agent's published files; 7 days) | R2 | AgentDO ([files](../control-plane/api/clients/#files)) |
 | Audit logs | R2 | FleetDO (hosts'), BrokerDO (credential issuance) |
 | Sandbox disk and memory chunks, manifests | S3, per cell | nestd; the head moves only through SandboxDO |
 | Secrets | BrokerDO (platform keys: Worker secrets) | Me; API clients, their own; BrokerDO, its own keys and MCP OAuth tokens |

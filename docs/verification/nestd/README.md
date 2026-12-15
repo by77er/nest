@@ -9,7 +9,7 @@ The parsers at nestd's trust boundaries are fuzzed. TLA+ and Quint stay for desi
 
 **Status:**
 - **Phase 1 done:** the fleet link (with the executor's dedup and the lease watchdog) is extracted and checked; Kani covers the pure decision functions that exist today; fuzz targets cover every wire parser; runtime assertions are in place.
-- **Phase 2 designed, not built** (below): sandbox incarnations (built so far: the decision functions in `nestd_core::incarnation`, and the lifecycle machine, run beside the shell, which calls only its create admission, `admit_create`), the proxy link, the gateway link and the runner link's brain table.
+- **Phase 2 designed, not built** (below): sandbox incarnations (built so far: the decision functions in `nestd_core::incarnation`, and the lifecycle machine, run beside the shell, which calls only its create admission, `admit_create`, and its VM-exit rule, `vm_exited`), the proxy link, the gateway link and the runner link's brain table.
 
 Evidence tiers ([dev/practices.md](../../../dev/practices.md#evidence-tiers)): every result here is **bounded**. A model check holds for the bounds it names, a Kani proof for its unwind bounds, and a fuzz run for the time it ran. None of it says anything about the real network, the real control plane or real hosts.
 
@@ -56,7 +56,7 @@ Evidence tiers ([dev/practices.md](../../../dev/practices.md#evidence-tiers)): e
 | Owed detaches | `nestd_core::detach::Detaches` (a data structure, not a stepped machine) | per guest: agent → (ask number, kill) while unconfirmed | ask, confirm (of the newest ask only) | none: the guest connection decides when to send (after each `configure`, before ready; every 10 s while owed; on a repeated `agent_detach`; before an attach of the agent) and keeps owed agents in `configure`; that ordering is checked by `guest.rs` and `tests/host.rs` tests, not modelled | none (memory only: the VM, and its guest, don't outlive nestd). **Constraint on memory restore (not built):** a restored guest outlives the connection that owed it a detach, so restore must carry what is owed, or the first `configure` drops the agent without stopping it | done (unit tests, mutants 0 missed) |
 | Process-driver tree rules | `nestd_core::tree` (pure functions, not a stepped machine) | none: the shell (`nestd::driver::tree`) keeps the pinned members and what it stopped | the process table as read (`/proc`), the pinned members, a snapshot of what has stopped, a task's `status` text | none: the shell opens the pidfds and sends the signals. The functions say who is a member (`members`), who is never signalled (`refusal`, `signallable`), whom a freeze's pass may stop (`stop_now`), the order of a thaw (`deepest_first`) and when a process runs no more (`runs_no_more`, `stop_pending_in`) | none | done (unit tests, mutants 0 missed); the shell's races with the kernel (a fork between two reads, a pid reused) are tested against real processes, not modelled |
 | Unchanged-disk memo | `nestd_core::checkpoint::ScanMemo` | per incarnation: the last stable pass's disk stamp and manifest | a pass (stable or not, with the stamp read after the sentinel), a stamp read before a commit | reuse the manifest, or read the disk | none (memory only) | done (M1) |
-| Incarnations | `nestd_core::incarnation` (decisions), `nestd_core::lifecycle` (the lifecycle machine, **run beside the shell, which calls only its create admission**: below) | per `(sandbox, epoch)`: phase, `meta` (head, clean, unanswered), tombstone, salvage retry | commands, driver and store outcomes, commit answers, a scan at start | write meta, boot, pause or stop the VM, send `commit_request`, rename to `.del`, proxy and gateway ops, report | `meta.json`, the directory | 2 |
+| Incarnations | `nestd_core::incarnation` (decisions), `nestd_core::lifecycle` (the lifecycle machine, **run beside the shell, which calls only `admit_create` and `vm_exited`**: below) | per `(sandbox, epoch)`: phase, `meta` (head, clean, unanswered), tombstone, salvage retry | commands, driver and store outcomes, commit answers, a scan at start | write meta, boot, pause or stop the VM, send `commit_request`, rename to `.del`, proxy and gateway ops, report | `meta.json`, the directory | 2 |
 | Proxy link | phase 2 | mirror, `seq`, listener ownership, resync | proxy frames, connection, timers | send op, resync, pass fds | none | 2 |
 | Gateway link | phase 2 | binding keys, per-sandbox entries, pause marks (per sandbox and epoch), tombstones | gateway frames, sandbox upserts/forgets/removes | send op, replay | none | 2 |
 | Runner link (brain table) | phase 2 | brains by agent: binding, state, connection | runner frames, `agent_start`/`agent_stop`, connection | send, report `agent_exited` | none | 2 |
@@ -65,11 +65,11 @@ Evidence tiers ([dev/practices.md](../../../dev/practices.md#evidence-tiers)): e
 
 ### Shell audit
 
-[`crates/nestd/src/fleet.rs`](../../../crates/nestd/src/fleet.rs) is 327 lines before its tests:
+[`crates/nestd/src/fleet.rs`](../../../crates/nestd/src/fleet.rs) is about 335 lines before its tests:
 - about 130 are the public types the host uses, plus the `OutboxEvent` instance. That instance only reads an event's kind (`EventKind`: audit with its record count, capacity, egress denied, port opened, other) and appends audit records when the core says to merge;
 - about 200 are the loop, the interpreter and the codecs.
 
-The core is 740 lines in [`crates/nestd-core/src/fleet.rs`](../../../crates/nestd-core/src/fleet.rs). It decides shedding and coalescing from the kind, and whether a peer error is fatal from its code (`error_is_fatal`, cross-checked by a nestd test against every code in nest-protocol).
+The core is about 670 lines before its tests, in [`crates/nestd-core/src/fleet.rs`](../../../crates/nestd-core/src/fleet.rs). It decides shedding and coalescing from the kind, and whether a peer error is fatal from its code (`error_is_fatal`, cross-checked by a nestd test against every code in nest-protocol).
 
 | Effect or input | I/O | Where (in `fleet.rs`) |
 |---|---|---|
@@ -171,57 +171,25 @@ Each spec is FleetDO's variant, the number of commands (each with or without a s
 
 ### What it found, and the fixes
 
-- **B1, commands lost by reordering (nestd and FleetDO).**
-  - **Mechanism:**
-    1. A higher batch overtook a lower one, either because the lower one awaited BrokerDO in `sendResolved`, or because it was issued during onHello's awaits.
-    2. nestd forwarded the higher one, then dropped the lower one as "still processing".
-    3. The higher one's cumulative ack deleted the lower one: never run, never answered.
-  - **Evidence:** reproduced against the extracted core with no fault (11 steps); the replay is a unit test (`a_batch_that_overtakes_a_lower_one_is_a_gap_not_an_ack`).
-  - **Fix (nestd):** the core forwards only the expected seq. That is `hello_ack.next_command_seq` (FleetDO's baseline: the lowest unacked seq above the host's `last_command_seq`, else `next_out`, read in the step that resets), raised to one past the last processed, then one past each forwarded batch. Anything else above what it has processed or is processing is a gap: it closes the connection, and the hello resends in order. The fleet contract already said a gap closes the socket ([fleet](../../interfaces/control-host/fleet/)).
-  - **Old Worker:** without the field (a FleetDO older than this release), the first batch after the hello is taken. Against main's FleetDO, which sends out of order, that fallback is unsound exactly as before, so the Worker deploys first. Against an in-order FleetDO without the field, it holds.
-- **H1, FleetDO sent batches out of seq order with no fault (FleetDO; found by the first independent review).**
-  - **Mechanism:** three paths put a higher batch on the wire before a lower one:
-    1. a batch issued while onHello awaited BrokerDO went out ahead of the hello's resend;
-    2. a plain batch overtook one awaiting BrokerDO in `sendResolved`;
-    3. two `agent_start`s resolved in either order.
-  - **Consequences:** against the new nestd, a reconnect per overtaking batch (a storm risk); against an old nestd, B1.
-  - **Evidence:** the checker without the chain fails `never_a_gap` and `reconnects_bounded` in 8 steps with no fault.
-  - **Fix (at the source):** one per-host send chain (`flush`) for `issueCommands` and the hello's resend.
-    - Each run sends everything above its socket's `sent` mark, batch by batch in seq order. A batch waits only for its own secrets, so a kill ahead of a secret batch is never held back by BrokerDO.
-    - Rows and seqs are still written synchronously; only the send moved, and issuers don't wait for it.
-    - A run that fails closes its socket.
-    - The alarm tick re-runs a host whose socket is behind the outbox.
-  - **Tests:** vitest on all three orderings, plus a BrokerDO failure mid-run.
-- **The expected seq stayed behind a batch that finished after the hello (nestd; found by the checker once FleetDO sent in order).**
-  - **Mechanism:** with one dropped connection, a batch still running at the reconnect finished after the hello, and its ack deleted it from FleetDO's outbox. The resend then started one past it while nestd still expected it: a gap, so a reconnect.
-  - **Fix:** `CommandsDone` moves the expected seq past the finished batch.
-  - **Test:** replayed as a core test (`a_batch_finished_after_the_hello_moves_the_expected_seq_past_it`); 20 steps without the fix.
-- **Offline `last_command_seq` went backwards (nestd).** A replayed older batch finishing while offline lowered it, so the next hello asked for acked batches, and with a gap check reconnected forever (the study's pilot showed the loop). Now it only rises. Test: `last_processed_never_moves_back_while_offline`.
-- **F2, capture race (FleetDO).** onHello captured the old lineage's unanswered commands after its awaits, so a command issued to the new process meanwhile was failed while the new process ran it, and its real result was dropped as redelivered (16 steps). Fix: the capture is taken in the same step as `rel.reset`.
-- **F3, capture lost with a FleetDO restart (FleetDO).** The capture is kept in `kv` (`orphaned_commands:<host>`) until failed, and every hello finishes it (20 steps without).
-- **F4, quiet BrokerDO failure (FleetDO).** A failed secret resolution left the batch until an unrelated reconnect (14 steps without). It now sends a retryable error and closes (4503).
-- **Stale hello (FleetDO; new).**
-  - **Mechanism:**
-    1. A hello waits in the host's queue while its socket drops.
-    2. The host reconnects, and when the stale hello runs it supersedes, so closes, the live socket before that socket's hello_ack.
-    3. Under one dropped connection this repeats as long as each stale hello outlasts the host's reconnect delay. The host gets no hello_ack (its lease lapses), and FleetDO's `last_rx` keeps being refreshed.
-  - **Fix:** onHello returns at once if its socket isn't open (`readyState`).
-  - **Caveats:**
-    - The loop's persistence depends on timing the model abstracts. vitest shows a stale hello closing the live socket, not the loop.
-    - That `readyState` reports `CLOSED` once the peer has closed was observed in the workers test pool. It is unverified on Cloudflare's runtime, and a silently half-open socket reads `OPEN` until the edge notices.
-- **B3, a dead process's event batch becomes the new lineage's baseline (FleetDO; the study's suspicion, now a 26-step trace).**
-  - **Mechanism:**
-    1. The batch arrives on the old socket after the new hello is queued.
-    2. It runs after the reset as the new lineage's first batch.
-    3. The new process's own batch 1 is acked as a duplicate, so its command result is lost.
-  - **Fix:** onEvents processes a batch only if its socket is still the host's helloed one.
-- **Shedding over-shed rank 1 (nestd, minor).** Rank 1 shed up to the whole original excess even when rank 0 had covered part of it. It now sheds only what's left.
+Each fix is a rule a later change could break. The checker's variants above remove the FleetDO fixes one at a time.
 
-- **FleetDO's own answers counted as the host's (FleetDO; review M2).**
-  - **Mechanism:** the failures written at a new process's hello, and `dropUnreported`'s, were untagged, so `killProgress` read them as the host processing commands.
-  - **Fix:** they carry `answered_by = 'fleet'`, and pruning keeps a fleet-answered row on a live host only for a kill.
-- **A FleetDO restart before `dropUnreported` (FleetDO; review L5).**
-  - **Fix:** the `kv` capture also records, at the reset, the leases the new process doesn't report. A recovery hello drops them too, and a host's death deletes the record.
+- **B1, commands lost by reordering (nestd and FleetDO).** A higher batch overtook a lower one (the lower one awaited BrokerDO in `sendResolved`, or was issued during onHello's awaits); nestd forwarded the higher one, dropped the lower as "still processing", and the higher one's cumulative ack deleted it: never run, never answered. Reproduced against the extracted core with no fault (11 steps); the replay is a unit test (`a_batch_that_overtakes_a_lower_one_is_a_gap_not_an_ack`).
+  - **Fix (nestd):** the core forwards only the expected seq: `hello_ack.next_command_seq` (FleetDO's baseline: the lowest unacked seq above the host's `last_command_seq`, else `next_out`, read in the step that resets), raised to one past the last processed, then one past each forwarded batch. Anything else above what it has processed or is processing is a gap: it closes the connection and the hello resends in order, as the [fleet contract](../../interfaces/control-host/fleet/) says.
+  - **Without the field** (a FleetDO that sends none), the first batch after the hello is taken. That holds against an in-order FleetDO and is unsound against one that sends out of order, so the Worker deploys first.
+- **H1, FleetDO sent batches out of seq order with no fault (found by the first independent review).** A batch issued while onHello awaited BrokerDO went out ahead of the hello's resend; a plain batch overtook one awaiting BrokerDO; two `agent_start`s resolved in either order. Against the new nestd that is a reconnect per overtaking batch; against an old one, B1. The checker without the fix fails `never_a_gap` and `reconnects_bounded` in 8 steps.
+  - **Fix:** one per-host send chain (`flush`) for `issueCommands` and the hello's resend. Each run sends everything above its socket's `sent` mark, batch by batch in seq order; a batch waits only for its own secrets, so a kill ahead of a secret batch is never held back by BrokerDO. Rows and seqs are still written synchronously, and issuers don't wait for the send. A run that fails closes its socket; the alarm tick re-runs a host whose socket is behind the outbox. vitest covers all three orderings and a BrokerDO failure mid-run.
+- **The expected seq stayed behind a batch that finished after the hello (nestd).** Its ack deleted it from FleetDO's outbox, so the resend started past it: a gap and a reconnect. Fix: `CommandsDone` moves the expected seq past the finished batch (`a_batch_finished_after_the_hello_moves_the_expected_seq_past_it`; 20 steps without).
+- **Offline `last_command_seq` went backwards (nestd).** The next hello then asked for acked batches, and with a gap check reconnected forever. It now only rises (`last_processed_never_moves_back_while_offline`).
+- **F2, capture race (FleetDO).** onHello captured the old lineage's unanswered commands after its awaits, so a command the new process ran was failed and its real result dropped (16 steps). Fix: the capture is taken in the same step as `rel.reset`.
+- **F3, capture lost with a FleetDO restart.** The capture is kept in `kv` (`orphaned_commands:<host>`) until failed, and every hello finishes it (20 steps without).
+- **F4, quiet BrokerDO failure (FleetDO).** A failed secret resolution left the batch until an unrelated reconnect (14 steps without). It now sends a retryable error and closes (4503).
+- **Stale hello (FleetDO).** A hello queued while its socket dropped ran after the host reconnected and superseded the live socket before its hello_ack, round after round: the host's lease lapsed while FleetDO's `last_rx` kept being refreshed. Fix: onHello returns at once if its socket isn't open (`readyState`).
+  - vitest shows a stale hello closing the live socket, not the loop, whose persistence depends on timing the model abstracts.
+  - That `readyState` reports `CLOSED` once the peer has closed was observed in the workers test pool; it is unverified on Cloudflare's runtime, and a silently half-open socket reads `OPEN` until the edge notices.
+- **B3, a dead process's event batch became the new lineage's baseline (FleetDO; a 26-step trace).** A batch from the old socket ran after the reset, so the new process's own batch 1 was acked as a duplicate and its result lost. Fix: onEvents processes a batch only if its socket is still the host's helloed one.
+- **Shedding over-shed rank 1 (nestd, minor).** It now sheds only what rank 0 left.
+- **FleetDO's own answers counted as the host's (review M2).** The failures written at a new process's hello, and `dropUnreported`'s, carry `answered_by = 'fleet'`, so `killProgress` doesn't read them as the host processing commands; pruning keeps a fleet-answered row on a live host only for a kill.
+- **A FleetDO restart before `dropUnreported` (review L5).** The `kv` capture also records, at the reset, the leases the new process doesn't report; a recovery hello drops them too, and a host's death deletes the record.
 
 The FleetDO fixes have vitest regressions in [control-plane/test/regressions.test.ts](../../../control-plane/test/regressions.test.ts) and [retention.test.ts](../../../control-plane/test/retention.test.ts), each mutation-checked. The nestd fixes have core tests and a WebSocket-level test in [crates/nestd/tests/fleet.rs](../../../crates/nestd/tests/fleet.rs).
 
@@ -271,7 +239,6 @@ Time is abstract: 5 s steps, 70 s explored. Frames are delayed any number of ste
 ### Residuals
 
 - A silently half-open socket reads `OPEN`, so the stale-hello guard misses it until the edge notices; one extra reconnect, not a loop.
-- After a FleetDO restart between `onCommandResult`'s write and its follow-up DO calls, the follow-ups are lost. That is true of every result, not only this path.
 - B5 (a frame an old nestd can't parse is dropped, and a later batch's ack covers it) is not modelled. The gap check now turns it into a reconnect loop instead of a silent loss, which is louder but still needs capability gating.
 - The fleet link's events direction is checked only with results as events, and FleetDO's event handler never fails (the study's B4, partial-batch re-application, is out of this model).
 
@@ -351,7 +318,6 @@ The seeds are built from `protocol/fixtures/` at every run and never committed, 
 
 `cargo mutants -p nestd-core` (cargo-mutants 27.1.0; exclusions with reasons in [`.cargo/mutants.toml`](../../../.cargo/mutants.toml)).
 - **Now:** 255 mutants, **0 missed** (241 caught, 14 unviable), about 2 min.
-- **The first run missed 44 of 160:** 31 were real test gaps, each now caught by a test that names the behaviour it pins. The rest are excluded: invariant conditions weakened where no input reaches the difference, a field only the checker's trace printer reads, a release-only hook, an `is_empty` nothing calls, a mutant that only hangs, and the `#[cfg(kani)]` proof code, which `cargo test` never compiles.
 - **Exclusions name a function and a mutation, never a line.** Where a function held both a killable mutant and an equivalent one of the same shape, the equivalent one's expression moved into a function of its own (the invariants' predicates, the heartbeat bookkeeping).
 
 ## CI
@@ -360,7 +326,7 @@ On every PR that touches their inputs: nestd-core's tests, its no-`std` build an
 
 ## Phase 2 design
 
-Phase 2 waits for the proxy link's rework (PR #28, open) to merge. Each machine moves out of `host.rs` the way the fleet link did:
+Phase 2 has begun with the incarnations' lifecycle machine (below); the proxy link waits for its rework (PR #28) to merge. Each machine moves out of `host.rs` the way the fleet link did:
 1. characterization tests first;
 2. the core with its invariants;
 3. a shell that only performs effects;

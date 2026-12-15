@@ -53,7 +53,7 @@ const schema = (properties: Record<string, Prop>): Schema => ({
   additionalProperties: false,
 });
 
-// Every tool states all three hints, so no client has to apply the spec's defaults to know them.
+// Every tool states all four hints, so no client has to apply the spec's defaults to know them.
 const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 
 function tool(name: string, title: string, description: string, inputSchema: Schema, hints: Omit<Tool["annotations"], "title">): Tool {

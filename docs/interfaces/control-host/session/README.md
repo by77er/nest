@@ -2,7 +2,7 @@
 
 > **Implemented contract.** In the design, `segment_ack` follows the SQLite commit; see [pending contract changes](../../README.md#pending-contract-changes).
 
-One WebSocket per **active** agent, opened by the agent runner after `agent_start`. It carries the native session file, canonical events, turn control, synchronous-hook caches and platform tool calls. The runner's hello carries the agent epoch AgentDO issued for this brain start (`agent_start.epoch`), for every agent; the sandbox epoch travels only inside the agent's binding ([gateway](../../gateway/)). A hello with epoch `0` (a runner that predates the agent epoch) is stale.
+One WebSocket per **active** agent, opened by the agent runner after `agent_start`. It carries the native session file, canonical events, turn control, synchronous-hook caches and platform tool calls. The runner's hello carries the agent epoch AgentDO issued for this brain start (`agent_start.epoch`), for every agent; the sandbox epoch travels only inside the agent's binding ([gateway](../../gateway/)). A hello with epoch `0` is stale (agent epochs start at 1).
 
 ## Messages
 
@@ -10,8 +10,8 @@ One WebSocket per **active** agent, opened by the agent runner after `agent_star
 
 | `type` | Reliable | Purpose |
 |---|---|---|
-| `hello` | first frame | agent, host, `instance_id` (random per brain process), epoch (the agent epoch), `session?`, `local_bytes?`, `last_seq?`, `tools_changed?` (true: the runner acts on `tools_changed`; absent from runners of the previous release, which are never sent it and list again only at their next start. A capability flag, kept until every runner sends it), `files?` (true: the runner puts `InboxMessage.files` in the sandbox and may send `file_upload`: [sandbox files](#sandbox-files); fixture `hello.files.json`), `compact?` (true: the runner runs `compact` turns; AgentDO sends one to no other runner: [compaction](../../../agents/compaction/); fixture `hello.compact.json`) |
-| `segment` | by offset | Raw JSONL bytes `[offset, offset+len)` of the native session file, base64. `base: true` means the file was rewritten (it shrank or its inode changed): discard earlier segments; this one starts at offset 0. A base segment carries `total_bytes` (optional): how many bytes of the rewritten file it and the segments right after it carry (a rewrite over 46 KiB goes in several). AgentDO makes the rewrite the resumable base only once that many are durable, so one cut off part-way never replaces the complete base before it. Fixture: `segment.base_total.json`; a runner of the previous release sends none (`segment.base.json`) and is committed at its first durable segment, as before |
+| `hello` | first frame | agent, host, `instance_id` (random per brain process), epoch (the agent epoch), `session?`, `local_bytes?`, `last_seq?`, `tools_changed?` (true: the runner acts on `tools_changed`; a runner without it lists again only at its next start), `files?` (true: the runner puts `InboxMessage.files` in the sandbox and may send `file_upload`: [sandbox files](#sandbox-files); fixture `hello.files.json`), `compact?` (true: the runner runs `compact` turns; AgentDO sends one to no other runner: [compaction](../../../agents/compaction/); fixture `hello.compact.json`) |
+| `segment` | by offset | Raw JSONL bytes `[offset, offset+len)` of the native session file, base64. `base: true` means the file was rewritten (it shrank or its inode changed): discard earlier segments; this one starts at offset 0. A base segment carries `total_bytes` (optional): how many bytes of the rewritten file it and the segments right after it carry (a rewrite over 46 KiB goes in several). AgentDO makes the rewrite the resumable base only once that many are durable, so one cut off part-way never replaces the complete base before it. Fixture: `segment.base_total.json`; without it (`segment.base.json`) AgentDO commits the base at its first durable segment |
 | `events` | seq | A batch of `model::AgentEvent` (each with its own per-agent `seq`), coalesced. Each event's `epoch` is the one this connection's hello presented; AgentDO drops any other |
 | `tool_call` | seq | A platform tool call relayed from nest-mcp: `call`, `turn?`, `name`, `arguments` |
 | `tools_list_request` | no | nest-mcp `tools/list` |
@@ -25,7 +25,7 @@ One WebSocket per **active** agent, opened by the agent runner after `agent_star
 
 | `type` | Reliable | Purpose |
 |---|---|---|
-| `hello_ack` | first frame | `durable_bytes` for the stream currently being received (the committed base, or a new base or session in progress); the runner resends session bytes from here. `last_seq`. `rule_approvals?` (true: this AgentDO answers `approval_check`; absent from the previous release's. A capability flag, kept until every runner checks approvals and no rollback reaches an AgentDO without it). `files?` (true: this AgentDO accepts `file_upload`; fixture `hello_ack.files.json`) |
+| `hello_ack` | first frame | `durable_bytes` for the stream currently being received (the committed base, or a new base or session in progress); the runner resends session bytes from here. `last_seq`. `rule_approvals?` (true: this AgentDO answers `approval_check`). `files?` (true: this AgentDO accepts `file_upload`; fixture `hello_ack.files.json`) |
 | `segment_ack` | no | `durable_bytes`, sent after the bytes are durable in R2 |
 | `run_turn` | seq | `turn`, `input{kind, text}`, written to Claude Code's stdin as a user message. `kind: compact` (text empty, only to a runner whose hello had `compact`) compacts the session instead, in a process of its own ([compaction](../../../agents/compaction/#idle-compaction); fixture `run_turn.compact.json`) |
 | `inbox` | seq | `InboxMessage{id, from, text, interrupt, ts_ms, files?}`, delivered through the inbox mirror at a tool boundary (`PostToolUse`) or at `Stop`, never through stdin. `interrupt: true` interrupts the turn instead, and no hook hands the message out: AgentDO queues it as the next turn. `files` only to a runner whose hello had `files` ([sandbox files](#sandbox-files); fixtures `inbox.files.json`, `cache_update.files.json`) |
@@ -88,6 +88,6 @@ A runner moves files between its agent's sandbox and AgentDO, which keeps them i
 nest-mcp (on the host) gets `tools/call`, and the runner sends `tool_call{seq, call, turn, name, arguments}`. AgentDO checks grants and runs the call (see [../tools/](../tools/)), then replies `tool_result{call, outcome}`.
 
 - **Idempotency key:** `(agent, epoch, call)`. A redelivered `tool_call` returns the stored outcome.
-- **Call ids:** `call = cal_<turn>-<n>`, generated by the runner.
+- **Call ids:** generated by the runner: `cal_<turn id without its _>-<n>`, with a random stem outside a turn.
 - **Pending:** if a call needs the operator's approval (a sink call from a tainted session), AgentDO records an ask and returns `pending{ask, message}` at once, and nest-mcp returns `message` as the tool's text. The model ends its turn, and the answer later arrives as `run_turn{input.kind: ask_answer}`.
 - **Timeouts:** the runner gives up after 150 s (`tool_call_timeout`), returns `error{outcome_unknown}` (not retryable) to the model and sends `cancel_call`. A late `tool_result` is acknowledged and discarded.

@@ -1,6 +1,7 @@
 //! `cargo run --release -- <spec> ...` checks each spec and prints the shortest counterexample for
 //! every violated property. A spec is a FleetDO variant with optional bounds:
-//! `fixed`, `main`, `no-baseline`, `late-capture`, `volatile-capture`, `broker-quiet`, then any of
+//! `fixed`, `main`, `no-baseline`, `late-capture`, `volatile-capture`, `broker-quiet`, `no-tick`, `stale-hello`,
+//! `stale-events`, `no-chain`, then any of
 //! `,cmds=N`, `,drops=N`, `,restarts=N`, `,resets=N`, `,broker=N`, `,secrets=0`.
 //! Example: `fixed,cmds=2,drops=1`. `lease[,...]` and `sentinel[,async][,trust-running][,keep-on-begin][,stale-records][,writes=N]
 //! [,commits=N][,restarts=N]` check the lease and the unchanged-disk short-circuit; `shadow[,...]` and

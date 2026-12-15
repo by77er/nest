@@ -10,7 +10,7 @@
 
 - **Tools:** the app is a remote MCP server; a [capability](../agents/capabilities/mcp/) attaches its tools to an agent's spec, with credentials from BrokerDO.
 - **Delivery:** the app reaches an agent through its inbox (`POST /v1/agents/<id>/inbox`), which wakes it, and reads what it needs over the API (transcripts, turns, the live trace).
-- **Hearing back:** agents the app creates as an API client report to it by webhook (turns completed, exits, asks, errors, timer firings: [events to the owner](../control-plane/api/clients/#events-to-the-owner)). An agent that spawns agents hears nothing from them automatically: its tasks say where to report.
+- **Hearing back:** agents the app creates as an API client report to it by webhook (turns completed, exits, asks, errors, timer firings, published files: [events to the owner](../control-plane/api/clients/#events-to-the-owner)). An agent that spawns agents hears nothing from them automatically: its tasks say where to report.
 - **Grouping:** the app keeps its own records of which agents and sandboxes belong to what; the kernel's grouping is ownership (an agent or client owns what it creates) and labels.
 
 ## Example structures

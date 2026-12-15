@@ -14,11 +14,16 @@ It's a standalone crate (its own `[workspace]` and lockfile), so `cargo test --w
 **Specs:**
 
 - **Fleet link:** `<variant>[,cmds=N][,drops=N][,restarts=N][,resets=N][,broker=N][,secrets=0]`.
-  - `variant` is `fixed`, `main` (FleetDO as on `edf6829`), or `fixed` with one fix removed: `no-baseline`, `late-capture`, `volatile-capture`, `broker-quiet`, `stale-hello` or `stale-events`.
+  - `variant` is `fixed`, `main` (FleetDO as on `edf6829`), or `fixed` with one fix removed: `no-baseline`, `late-capture`, `volatile-capture`, `broker-quiet`, `no-tick`, `stale-hello`, `stale-events` or `no-chain`.
   - The defaults are 3 commands and one of each fault.
 - **Lease:** `lease[,unit=MS][,horizon=STEPS][,drops=N][,suspends=N][,suspend=STEPS][,inflight=N]`.
-- **Unchanged disk:** `sentinel[,async][,trust-running][,writes=N][,commits=N][,restarts=N]`; `async` and `trust-running` are the two broken shells, each expected to fail.
-- **Incarnation lifecycle:** `incarnation[,today][,same-epoch][,stuck-archive][,lapsed-create][,disk-only][,cmds=N][,fences=N][,epochs=N]`. The default is the shell with the audit's three fixes, which holds; `today` is the shell as it is, and `same-epoch`, `stuck-archive` and `lapsed-create` each remove one fix. Each is expected to fail the property its fix is there for. `unfenced-resume` makes a resume ignore the fence, which fails the fenced-VM property (so that property can fail).
+- **Unchanged disk:** `sentinel[,async][,trust-running][,keep-on-begin][,stale-records][,writes=N][,commits=N][,restarts=N]`. `async`, `trust-running`, `keep-on-begin` and `stale-records` are broken shells, each expected to fail.
+- **Shadow cut:** `shadow[,live-base][,stale-shadow-map][,writes=N][,cuts=N]`. `stale-shadow-map` is expected to fail; `live-base`, the alternative comparison, holds.
+- **Two shadows:** `slots[,unheld-queue][,writes=N][,cuts=N]`. `unheld-queue` is expected to fail.
+- **Incarnation lifecycle:** `incarnation[,today][,same-epoch][,stuck-archive][,lapsed-create][,unfenced-resume][,disk-only][,cmds=N][,fences=N][,epochs=N]`.
+  - The default is the shell with the audit's three fixes, which holds.
+  - `today` is the shell as it is, and `same-epoch`, `stuck-archive` and `lapsed-create` each remove one fix. Each is expected to fail the property its fix is there for.
+  - `unfenced-resume` makes a resume ignore the fence, which fails the fenced-VM property (so that property can fail).
 
 **Environment variables:**
 

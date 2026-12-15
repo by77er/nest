@@ -10,13 +10,27 @@ What a model of FleetDO ↔ nestd ↔ EC2 ↔ Cloudflare needs: state, transitio
 | `index.ts` | [control-plane/src/index.ts](../../../control-plane/src/index.ts) |
 | `fleet.rs`, `host.rs` | [crates/nestd/src/fleet.rs](../../../crates/nestd/src/fleet.rs), [crates/nestd/src/host.rs](../../../crates/nestd/src/host.rs) |
 
-> **Status** (by reading `main`, 2026-11-02):
-> - **#30:** the tick expires any silent host, and one holding no lease at once (`expireSilent`): B4 fixed, and H6 applies to any kind.
-> - **#36:** two host kinds, `sandbox` and `brain` (stored as `burst` and `controller` for one release); the `burst` rows below are today's sandbox hosts.
-> - **#39:** one per-host send chain and nestd's in-order command check: B1 and B2 fixed ([nestd/](../nestd/)).
-> - **#62:** every status write is one guarded transition, `hostStep` in `control-plane/src/lib/host-lifecycle.ts` (applied by `FleetDO.move`; deaths by `FleetDO.die` and `deathPlan`), named after H4-H13; nothing leaves `dead` (B3 fixed). A drain is kept in `hosts.drain_ms`, so H4 and H7 return a drained host to `draining` and H10 records a drain from any live status (B5 fixed). H7 never applies to a host whose instance FleetDO is terminating (EC2 and an instance id): only H8 ends its STONITH (owner decision 4). A launch is recorded before RunInstances and repeated with its client token until EC2 answers or `enroll_timeout_ms` passes; only demand plans a new one (B6 fixed). A token is rotated on every hello (B11 fixed). An unparseable EC2 answer throws (B7 half fixed). Every FleetDO-written answer, a dead host's commands included, goes through `answerByFleet` (§2.4's "host dead" row). A launched host that enrolled but never said hello dies once `enroll_timeout_ms` has passed since its enrollment (H13). A heartbeat from a host that isn't `active`, `draining` or `stonith_pending` gets no ack, and H4 is written in the step that acks the hello.
-> - B9 and B10 have not been re-checked. B8 is fixed (2026-11-18, [host drain](../host-drain/)).
-> - **Re-dated 2026-11-06** (by reading `main` at `9fd147ff` plus #187; `file:line` below stays at `edf6829`, function names resolve): B3 fixed (every status write goes through `move` → `hostStep`); B10 fixed (only the commands captured at the reset's step are failed); B11 fixed (a token on every hello); §2.4's dead-host row fixed (`die` answers a dead host's commands; a command issued to a dead or unknown host is answered at once). B6 mostly fixed: an intent older than `enroll_timeout_ms` is dropped, so a lost answer whose retries all failed for 10 min still leaks an instance. H11 also applies from `expired`; H7 is refused for a terminating or wedged host. New, not inventoried as transitions: `hostWedged` (refuses hellos and heartbeats, STONITH 30 s after the last renewal), the launch intent in `kv` with a no-room backoff, `sendResolved` dropping an `agent_start` already answered. Result follow-ups (§2.4's "→ result"): owed until run since #187. Still open: B7 half (EC2 `NotFound` counts as dead), B8, B9 half.
+> **Status** (by reading `main`; `file:line` below stays at `edf6829`, function names resolve):
+> - **Fixed:**
+>   - B1, B2 (#39): one per-host send chain and nestd's in-order command check ([nestd/](../nestd/)).
+>   - B3 (#62): every status write is one guarded transition, `hostStep` in `control-plane/src/lib/host-lifecycle.ts`, applied by `FleetDO.move`; deaths go through `FleetDO.die` and `deathPlan`. Nothing leaves `dead`.
+>   - B4 (#30): the tick expires any silent host, and one holding no lease at once (`expireSilent`); H6 applies to any kind.
+>   - B5 (#62): a drain is kept in `hosts.drain_ms`, so H4 and H7 return a drained host to `draining`, and H10 records a drain from any live status.
+>   - B8 (2026-11-18, [host drain](../host-drain/)).
+>   - B9: H11 and H12 wait while the host holds a stale incarnation whose `sandbox_destroy` isn't issued yet, that is until it is clean or its 11 min salvage window has passed.
+>   - B10: only the commands captured in the reset's step are failed.
+>   - B11 (#62): a token is rotated on every hello.
+>   - §2.4's dead-host row (#62): `die` answers a dead host's commands through `answerByFleet`, and a command issued to a dead or unknown host is answered at once.
+> - **Partly fixed:**
+>   - B6 (#62): a launch is recorded as an intent in `kv` before RunInstances and repeated with its client token until EC2 answers; only demand plans a new one. An intent older than `enroll_timeout_ms` is dropped, so a lost answer whose retries all failed for 10 min still leaks an instance.
+>   - B7 (#62): an unparseable EC2 answer throws, but `InvalidInstanceID.NotFound` still counts as dead.
+> - **Other changes since `edf6829`:**
+>   - #36: two host kinds, `sandbox` and `brain`, still stored as `burst` and `controller`; the `burst` rows below are today's sandbox hosts.
+>   - H7 is refused for a host whose instance FleetDO is terminating (EC2 and an instance id) or a wedged one: only H8 ends its STONITH (owner decision 4). H11 also applies from `expired`.
+>   - H13 (#62): a launched host that enrolled but never said hello dies once `enroll_timeout_ms` has passed since its enrollment.
+>   - A heartbeat from a host that isn't `active`, `draining` or `stonith_pending` gets no ack, and H4 is written in the step that acks the hello.
+>   - Not inventoried as transitions: `hostWedged` (refuses hellos and heartbeats, STONITH 30 s after the last renewal), the launch intent's no-room backoff, and `sendResolved` dropping an `agent_start` already answered.
+>   - A result's follow-ups (§2.4's "→ result") are owed until run since #187.
 
 Design docs: [FleetDO](../../control-plane/durable-objects/fleet/), [autoscaling](../../compute/autoscaling/), [fleet channel](../../interfaces/control-host/fleet/), [enrollment](../../interfaces/control-host/enrollment/).
 

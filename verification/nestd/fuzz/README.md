@@ -8,7 +8,7 @@ Code is named by function, not line.
 
 | Target | Input | Production code exercised | Properties |
 |---|---|---|---|
-| `guest_stream` | byte 0 picks the read-chunk boundaries; the rest is the vsock port-1024 stream after the handshake | `nest_protocol::guest::frame::Decoder::{push,next_frame}`, driven as nestd's guest session does (`read_frame` in crates/nestd/src/guest.rs) and as nest-gateway's guest pipe does (`connection` in crates/nest-gateway/src/server.rs). Each JSON frame is parsed as `ControlFrame` | no panic; same frames, error and remainder whatever the chunking; `frame::encode` of each frame (what nest-gateway relays) equals the wire bytes; every parsed `ControlFrame` re-encodes through `frame::encode_json` (which `expect`s) and decodes back equal |
+| `guest_stream` | byte 0 picks the read-chunk boundaries; the rest is the vsock port-1024 stream after the handshake | `nest_protocol::guest::frame::Decoder::{push,next_frame}`, driven as `nest_protocol::guest::framed::FramedReader` drives it for nestd's guest session (`Session` in crates/nestd/src/guest.rs) and nest-gateway's guest pipe (`connection` in crates/nest-gateway/src/server.rs). Each JSON frame is parsed as `ControlFrame` | no panic; same frames, error and remainder whatever the chunking; `frame::encode` of each frame (what nest-gateway relays) equals the wire bytes; every parsed `ControlFrame` re-encodes through `frame::encode_json` (which `expect`s) and decodes back equal |
 | `guest_control_json` | one control-channel JSON payload | `serde_json::from_slice::<ControlFrame>` (hello, ports, task_exited, cli with `CliCommand`, replies with `CliResult`), then the same payload framed and read 1 byte at a time | as above |
 | `vsock_handshake` | the hybrid-vsock reply line | `handshake::parse_ok_line` as `vsock::connect` (crates/nestd/src/vsock.rs) uses it, and `parse_connect_line` | no panic; `ok_line`/`connect_line` of a parsed port parse back to it |
 | `proxy_events` | one seqpacket datagram from nest-proxy | `fdpass::recv::<ProxyEvent>` (crates/nest-protocol/src/host.rs) over a real `SOCK_SEQPACKET` socketpair, as the proxy link's hello and reader call it (crates/nestd/src/proxy_link.rs) | no panic, no fds returned; >64 KiB is `InvalidData` (truncated), empty is EOF; a parsed event round-trips |
@@ -22,13 +22,16 @@ Not covered here: the nest-gateway client side (its WebSocket `bind` text and th
 
 ## Running
 
-cargo-fuzz needs nightly. [rust-toolchain.toml](rust-toolchain.toml) pins `nightly-2026-08-21`, which applies when cargo runs from this directory through the rustup proxies. A `RUSTUP_TOOLCHAIN` in the environment, or a tool manager's shim on `PATH` (mise), overrides the file: put `~/.cargo/bin` first on `PATH`.
+cargo-fuzz needs nightly. [rust-toolchain.toml](rust-toolchain.toml) pins `nightly-2026-08-21`, which applies when cargo runs from this directory through the rustup proxies. `run.sh` unsets `RUSTUP_TOOLCHAIN`, but a tool manager's shim on `PATH` (mise) still overrides the file: put `~/.cargo/bin` first on `PATH`.
 
 ```sh
-cargo install --locked cargo-fuzz           # 0.13.2 was used
-verification/nestd/fuzz/run.sh guest_stream 600   # target, seconds, extra libFuzzer flags
+cargo install --locked cargo-fuzz@0.13.2   # the version CI pins
+verification/nestd/fuzz/run.sh guest_stream 600      # target, seconds, extra libFuzzer flags
+verification/nestd/fuzz/run.sh guest_stream replay   # each seed and corpus input once
 python3 -I gen_seeds.py && cargo test       # from this directory: the seeds still decode
 ```
+
+CI's `fuzz-nestd` job (ci.yml) is deterministic: the seeds still decode, and every target replays its seeds and corpus. Timed fuzzing runs weekly in [fuzz.yml](../../../.github/workflows/fuzz.yml), which grows the corpus CI replays.
 
 `run.sh` sets `-rss_limit_mb=2048 -malloc_limit_mb=2048 -timeout=60` (generous: every input runs in milliseconds, and on a heavily loaded machine a 10 s limit fired on stalls, not hangs) and a `-max_len` per target: 64 KiB (one socket read), 128 KiB with `-len_control=0` for `proxy_events` (past the 64 KiB packet limit, below the socket buffer, reached early), and 256 B for `vsock_handshake`. The corpus grows in `corpus/<target>/` and crashes land in `artifacts/<target>/` (both gitignored). Reproduce a crash with `cargo fuzz run --fuzz-dir . <target> <artifact>` and minimize it with `cargo fuzz tmin --fuzz-dir . <target> <artifact>`.
 

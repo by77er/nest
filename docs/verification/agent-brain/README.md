@@ -202,16 +202,4 @@ Doc mismatches:
 
 ## 9. Modelling notes
 
-- **Abstraction:**
-  - Agents: 1. Hosts: {A, B} with status and lease. Epochs <= 4. Turns <= 2. Crash budget 3.
-  - DO methods are split into atomic steps at each await, re-reading state after it. A DO reset can happen at any await and drops the volatile variables.
-  - Fleet channels are per-host FIFOs; `kill` and `fence` act on arrival.
-  - Runner registration is a separate step after dispatch (exposes A-2).
-  - Time is abstract. Expiry is enabled only when every brain on the host is dead, unless a `runnerWedged(h)` fault is on (exposes A-6). Drained-dead is a separate action (exposes A-1).
-  - For L3, model RPC call stacks, the single-flight join and SandboxDO's inline or alarm notify.
-- **Action to code:** wake A1, start A2/A2s/A3, hello A4, exit F2→A5, hostLost F6/F7/F8/F10→A6, deadlines A7-A10, stop A11, move A12, drain F10→A13, kill-arrive N1, start-dispatch N2, runner-register N4, runner-stop N5, lease-lapse N6, proc-exit N7, turn Q1-Q6.
-- **Bounds to try:** 2 hosts × 3 epochs × 1 sandbox move × 1 drain × 1 lost RPC answer finds every A-item.
-- **Runtime assertions and tests now:**
-  1. In `startBrain`, assert `awaiting_exit = ⊥` whenever `host ≠ prev.host` (S3).
-  2. In `dispatch`, assert the attachment's epoch is `agent_epoch` (S2).
-  3. Tests: a drained host with a brain row (A-1); a kill arriving while a start waits on a stopping brain (A-2); a hello at epoch N from the old host during `awaiting_exit` is refused (A-3); an exit during killForMove's awaits doesn't wedge a host (A-4); a silent no-lease sandbox host is expired (A-5); `onHostLost` failing once is retried (M-3).
+The model built from this inventory, with its map from model actions to code and the bounds it was checked at, is the [pilot](pilot/#what-is-modelled).

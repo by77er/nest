@@ -8,16 +8,18 @@ mirroring `crates/nest-protocol`). Every fixture in `protocol/fixtures/control/`
 |---|---|
 | `src/index.ts` | Worker: enrollment, WebSocket routing (host-token auth), signed blob URLs, admin API |
 | `src/do/fleet.ts` | **FleetDO** (one per cell): enrollment, fleet channel, leases, expiry, STONITH, placement, commands |
+| `src/do/fleet-rekey.ts` | The one schema change that renames and drops (`host_agents` rekeyed by `(agent, host)`), fenced to this file (docs/control-plane/#upgrades) |
 | `src/do/sandbox.ts` | **SandboxDO**: epoch, commit compare-and-set, generations, layered policy and expiring grants, idle refcount, ports |
 | `src/do/agent.ts` | **AgentDO**: session channel, segments to R2 (acked after the put), turns, inbox, interrupts, hook caches, tool relay, the sink gate (`src/lib/sinks.ts`), the MCP client of its mcp capabilities (`src/lib/mcp-proxy.ts` over `src/lib/mcp.ts`; docs/agents/capabilities/mcp/), brokered actions and their journal (`src/lib/brokered.ts`; docs/agents/capabilities/brokered/), `egress_policy`, and the grants it holds, checked down their chain for `read_transcript` and `list` (`src/lib/grants.ts`, pure but for the chain's two lookups; docs/agents/tools/#grants) |
 | `src/do/mcp-connector.ts` | **McpConnectorDO**: one per remote MCP server and credential: the shared tool list, change notices to agents, call admission (docs/control-plane/durable-objects/mcp-connector/) |
-| `src/do/workstream.ts` | **WorkstreamDO** (stub): workstreams left the platform; the class stays declared, serving only health (its alarm re-arms daily while the previous release's decision events wait), until stage 4 deletes it |
 | `src/do/broker.ts` | **BrokerDO**: Claude setup tokens, injection secrets, capability credentials (`cap:<name>`, read by AgentDO only), MCP OAuth tokens (`OAuthStore`, `src/lib/mcp-auth.ts`), http profile credentials (`http:<name>`), the argument secret scan, the caller identity keys and signer (`src/lib/identity.ts`, served at `/.well-known/jwks.json`), and the issuance audit in R2 |
 | `src/do/catalog.ts` | **CatalogDO** (one): templates and capabilities, seeded with `worker` and `captain` and migrated once per later seed version (new entries; the task ledger's and the channel capabilities removed), and API clients' namespaces (`<client>/<entry>`); expansion is `src/lib/spec.ts` (pure), held to a client's grant in its subtree |
 | `src/do/client.ts` | **ClientDO** (one per API client, plus the `directory` of names): the record, grant and token hash, the registry of its subtree that its maximums count and it lists, and its webhook with the backlog of events it delivers (`src/lib/client-events.ts`); grants, tokens and labels are `src/lib/clients.ts` (pure) (docs/control-plane/durable-objects/client/) |
-| `src/do/channel.ts` | **ChannelDO** (stub): channels left the platform; the class stays declared, serving only health and re-arming a previous release's alarm, until stage 4 deletes it |
-| `src/do/tasks.ts` | **TaskLedgerDO** (stub): the task ledger left the platform; the class stays declared, serving only health, until stage 4 deletes it |
-| `src/lib/` | Reliable channels (strict in-order inbound, serial queue) and deadlines, host tokens, AWS identity (CMS RSA) verifier, CA signing, EC2 STONITH, tool registry, and where guards name `injected: "*"` and its host gate (`injected-any.ts`) |
+| `src/env.ts` | The Worker's bindings, secrets and vars (below) |
+| `src/protocol/` | Wire types (zod): `control.ts` (fleet and session channels), `gateway.ts` (hands targets and bindings), `model.ts` (shared ids, enums, error codes) |
+| `src/lib/` pure cores | One per state machine, each applied by its DO in one synchronous step: `sandbox-lease.ts`, `slots.ts`, `host-lifecycle.ts`, `command-result.ts`, `brain.ts`, `turns.ts` (`TurnQueue`), `calls.ts` (`CallLedger`), `members.ts`, `client-names.ts`, `retention.ts`, `lifetimes.ts`, `abandoned.ts`, `placement.ts`, `retry.ts`, `credentials.ts`, `spec.ts` |
+| `src/lib/` plumbing | `reliable.ts` (strict in-order channels, serial queue, `Deadlines`), `tokens.ts` (host tokens, signed blob URLs, share links), `binding.ts` (binding tokens), `stored.ts` (closed enums read back from storage), `registry.ts` (platform tools), `outbound.ts` (outbound request records), `files.ts` (`FileStore`), `senders.ts` (inbox senders), `build.ts` (the deploy's config digest), `util.ts` |
+| `src/lib/` AWS and Cloudflare | `aws.ts` (bounded signed calls), `ec2.ts` (launches, STONITH), `kms.ts` and `ca.ts` (the proxy root CA and intermediates), `ssm.ts` (the host AMI parameter), `aws-identity.ts` (instance identity verifier), `enroll-breaker.ts`, `cloudflare.ts` (tunnels) |
 | `test/regressions.test.ts` | One regression test per finding of the control-plane review |
 
 ## Commands
@@ -57,31 +59,28 @@ npm run dev        # wrangler dev --local, state persisted in .wrangler/state
      (operator overrides: `launch`, `rules`, `tools` (narrows only), `credential`, `ephemeral`; an agent's own
      spawn, `agent_spawn`, takes only `SpawnerOverrides`, which narrow) and sends `agent_start` to
      the host; an agent with a sandbox takes its cell (a mismatch is refused with 409), and an `owner` must name an
-     agent. For one release `workstream` is accepted and ignored, `role` is read as the same-named template,
-     `captain` as `owner`, top-level `launch` and `rules` as overrides, and `grants` intersects the tools silently.
+     agent. `grants` confers [grants](../docs/agents/tools/#grants) on the agent (a list of tool names is refused). For one release
+     `workstream` is accepted and ignored, `role` is read as the same-named template, `captain` as `owner`, and top-level
+     `launch` and `rules` as overrides.
      Answers 201 with the agent and `started`; a start that can't run yet (no brain host, a cold cell) keeps its
      intent and runs when room appears, and the answer says why in `start_waiting` (an error body) with `started: null`
-   - `POST /v1/agents/<id>/start {host?, restart?, launch?, when?}`: start (or restart) the brain; with `restart: true`, `launch: {model?, effort?}` restarts it on them, resuming its session, and `when: "idle"` only between turns (`409 busy` while a turn runs or is queued) (the owner's: [restarting on another model](../docs/control-plane/api/#restarting-on-another-model)); `host` puts it on a chosen active,
-     connected host of the cell (for a test); hands still go through the sandbox's gateway. Answers `{host, cmd}`;
-     `kind: none` when the brain already runs (nothing sent; `{restart: true}` restarts it: condemned, then started
-     again once released); `kind: waiting, waiting_for: <host>` when the brain runs on another host: it is condemned
-     and killed there, and this start (kept as the agent's intent, merged with any other start wanted meanwhile) runs
-     once that brain's exit or its host's loss releases it
-   - `POST /v1/agents/<id>/turns {text}` · `/inbox` · `/interrupt`
+   - `POST /v1/agents/<id>/start {host?, restart?, launch?, when?}`: start the brain. Answers `{kind, host, cmd}`: `started`;
+     `none` when it already runs (nothing sent); `waiting, waiting_for: <host>` when it runs elsewhere and is being
+     condemned there (the start, kept as the agent's intent, runs once that brain is released). `restart: true` restarts
+     it, with `launch: {model?, effort?, compaction?}` on another launch and `when: "idle"` only between turns
+     ([restarting on another model](../docs/control-plane/api/#restarting-on-another-model)); `host` (the operator's, for
+     a test) picks an active, connected brain host of the cell
+   - `POST /v1/agents/<id>/turns {text}` · `/inbox` · `/interrupt` · `GET /v1/agents/<id>/turns`
+   - `POST|GET /v1/agents/<id>/files`, `GET /v1/agents/<id>/files/<file>`: files to and from the agent's sandbox ([files](../docs/control-plane/api/clients/#files))
    - `PUT /v1/agents/<id>/rules [ToolRule]` replaces an agent's rules until `DELETE /v1/agents/<id>/rules` clears them; otherwise an agent reads its capabilities' rules as they are now, after its spawner's narrowing, so a capability write reaches it ([rules](../docs/control-plane/durable-objects/agent/#rules))
-   - `POST /v1/agents` and `POST /v1/sandboxes` take an `Idempotency-Key` header (`src/lib/idempotency.ts`): the same key and
-     body within 24 h answer the first object (`Idempotent-Replayed: true`), another body 409 ([idempotency keys](../docs/control-plane/api/#idempotency-keys)).
-     Only a cell's own routes read `?cell=` (the fleet, hosts, images, lifetimes, tunnels, GC, root CA, the operator's
-     listings); the rest need none ([which routes take a cell](../docs/control-plane/api/#which-routes-take-a-cell))
+   - `POST /v1/agents` and `POST /v1/sandboxes` take an `Idempotency-Key` header ([idempotency keys](../docs/control-plane/api/#idempotency-keys)).
+     Only a cell's own routes read `?cell=` ([which routes take a cell](../docs/control-plane/api/#which-routes-take-a-cell))
    - `GET /v1/agents?cell=&label=k=v&state=live|ended|all&limit=&cursor=` and the same for `GET /v1/sandboxes`: the cell's
      registry (FleetDO), or `?client=cli_…` a client's subtree (ClientDO); `label` repeats, each must hold. `POST /v1/agents`
      and `POST /v1/sandboxes` take `labels` (up to 16, fixed once set), and `owner` may be `user`
-   - `GET /v1/agents/<id>/asks`: its calls held for the operator (sink approvals, tool rules in `ask` mode), oldest
-     first, `{ask, question, created_ms, approval?: {name, tool}}`; `POST /v1/agents/<id>/asks/<ask>/answer {answer}`
-     decides one, and the decision reaches the agent as an `ask_answer` turn
-   - `GET /v1/asks?label=k=v&limit=&cursor=&include=input`: the open asks of a page of live agents at once (20 each, `more`
-     names the rest), each with its agent, owner and labels, read from each AgentDO when asked; held calls' inputs only
-     with `include=input`, at most 1 MiB a page (`input_left_out` names the rest) ([open asks across agents](../docs/control-plane/api/#open-asks-across-agents))
+   - `GET /v1/agents/<id>/asks` · `POST /v1/agents/<id>/asks/<ask>/answer {answer}` · `GET /v1/asks?label=&limit=&cursor=&include=input`:
+     calls held for the operator, one agent's or a page of live agents' ([approvals](../docs/control-plane/api/),
+     [open asks across agents](../docs/control-plane/api/#open-asks-across-agents))
    - `POST /v1/sandboxes/<id>/grants {host, ttl_ms, ports?}`
    - `GET /v1/agents/<id>/transcript` (whole committed base) · `?since=<entry>&limit=<n>` (a page:
      `{lines, next_seq, more}`)
@@ -96,6 +95,11 @@ npm run dev        # wrangler dev --local, state persisted in .wrangler/state
      Returns the host's status and `leases`, how many sandboxes it still holds: watch `GET /v1/admin/fleet`, and ask
      again if a sandbox stays `running` (a suspend whose commit failed isn't retried while an agent works in it). 404
      for a host the cell doesn't have; 409 for a brain host, or one neither active nor draining
+   - `GET /v1/admin/hosts/<id>`: one host's status. `POST /v1/admin/fleet/enroll-breakers/reset {role?, type?}`: close the cell's
+     [enrolment breakers](../docs/compute/autoscaling/)
+   - `GET /v1/admin/gc`, `POST /v1/admin/gc/run`, `POST /v1/admin/gc/register {sandboxes}`: object-store GC's status, a run now
+     (dry until one completes), and registering sandboxes the registry lacks ([GC](../docs/sandbox/state/object-store/#garbage-collection));
+     `GET /v1/sandboxes/<id>/generations`: a sandbox's generation chain
    - `POST /v1/admin/hosts/<id>/confirm-dead`: manual STONITH (also releases the host's tunnel and record; a host
      still running cloudflared keeps its tunnel undeletable until the instance is gone, and the sweep finishes it)
    - `POST /v1/admin/tunnels/sweep?cell=<cell>`: run the daily tunnel sweep now; returns what it deleted, retried,
@@ -115,13 +119,14 @@ npm run dev        # wrangler dev --local, state persisted in .wrangler/state
      reaches every live sandbox of the cell as a new policy version (docs/sandbox/networking/egress/policy/#base-layer)
    - `POST /v1/admin/launched {instance_id, role, account_id?, region?, cell}`: record an instance we
      launched so it may enroll with its AWS identity document (as that role, from that account and region)
+   - `DELETE /v1/admin/secrets/<name>` removes a secret ([BrokerDO](../docs/control-plane/durable-objects/broker/))
    - Injection secrets: `PUT /v1/admin/secrets/inject:<binding>` (or `inject:<binding>:<sandbox>`; `inject:<binding>:<ws_…>` is still read for older secrets)
    - A remote MCP server: its bearer token with `PUT /v1/admin/secrets/cap:<name>`, then
      `PUT /v1/admin/capabilities/<name> {"mcp": {"url": "https://…/mcp", "auth": "cap:<name>", "tools": [...]}}` and the capability
      added to a template (`docs/agents/capabilities/mcp/`); without `auth`, no bearer is sent and the server verifies `Nest-Identity`
    - Over OAuth: `"auth": {"oauth": "cap:<name>", "client"?: "cap:<name>-client", "scopes"?: [...]}`, then
      `POST /v1/admin/capabilities/<name>/oauth {scopes?}` (answers `authorize_url`: open it and approve), which lands on the public
-     `GET /v1/oauth/callback`; `GET /v1/admin/capabilities/<name>/oauth` shows the state, never a token. nest's client ID metadata
+     `GET /v1/oauth/callback`; `GET /v1/admin/capabilities/<name>/oauth` shows the state, never a token, and `DELETE` revokes it. nest's client ID metadata
      document is the public `GET /v1/oauth/client.json` (`docs/agents/capabilities/mcp/#oauth`)
    - Brokered actions (`docs/agents/capabilities/brokered/`): a profile's credential with `PUT /v1/admin/secrets/http:<name>`, then a capability
      `{"brokered": [{"action": "http.request", "profile": "<name>", "base_url": "https://…", "methods": ["GET"], "auth": {"secret": "http:<name>"}}, …]}`
@@ -129,25 +134,26 @@ npm run dev        # wrangler dev --local, state persisted in .wrangler/state
 
 ## API clients
 
-External systems (docs/control-plane/api/clients/): `POST /v1/admin/clients {name, grant}` (answers the token once:
-`nest_cli_<id>_<secret>`) · `GET /v1/admin/clients` · `GET|PATCH /v1/admin/clients/<cli> {grant}` ·
-`POST /v1/admin/clients/<cli>/rotate` · `DELETE /v1/admin/clients/<cli>` (409 while its subtree lives). A grant is
-`{cells, credentials, mcp_urls, secrets, inject_hosts, egress_hosts, max_agents, max_sandboxes}` (no GitHub fields: a stored grant's are dropped on read). With its token a client calls the owner routes
-(`auth: "owner"` in `src/index.ts`: create, list, read, turns, inbox, interrupt, start, stop and end, children, transcript, live trace and its history,
-brokered journal, asks and answers; sandbox create, list, read, destroy, lifetime and effective policy) on its own subtree only
-(anything else answers as an unknown id, 404), with `SpawnerOverrides`, and writes its catalog namespace:
-`GET /v1/catalog` · `GET|PUT|DELETE /v1/catalog/templates/<client-name>/<entry>` and `…/capabilities/…` · `POST|GET|DELETE
-/v1/catalog/capabilities/<client-name>/<entry>/oauth`, OAuth for a capability whose `auth` is `{authorize}` (its own client identity: the
-public `GET /v1/oauth/clients/<cli>.json` and `GET /v1/oauth/callback/<cli>`; `docs/control-plane/api/clients/#mcp-credentials`). Its own, with a
-client token only: its secrets (`src/lib/client-secrets.ts`): `PUT|DELETE /v1/clients/self/secrets/<name> {value, description?}` and
-`GET /v1/clients/self/secrets` (names and metadata, never a value; the operator's `GET /v1/admin/clients/<cli>/secrets`),
-within `secrets {max_count, max_bytes}`; bindings naming them (`inject` in its templates, overrides and `POST /v1/sandboxes`,
-hosts within `inject_hosts`) are injected by nest-proxy. Egress rules within `egress_hosts` (`egress {allow: [{host, ports?}]}` in its templates, overrides and
-`POST /v1/sandboxes`), env (`env {NAME: value}`), request guards that only refuse (`guards [...]`, sent as `client:<name>`), and the live sandbox's client layer,
-`GET|PUT /v1/sandboxes/<id>/client-policy {egress?, inject?, env?, guards?}` (`src/lib/client-egress.ts`, `src/lib/sandbox-env.ts`, `src/lib/client-guards.ts`). An agent's timers (`src/lib/timers.ts`): `GET /v1/agents/<id>/timers`, `DELETE /v1/agents/<id>/timers/<name>`.
-Its events (`src/lib/client-events.ts`): `PUT /v1/clients/self/webhook {url}` (https; answers the signing secret once);
-its agents and sandboxes hand them to ClientDO from their alarms, and ClientDO POSTs each, signed (`Nest-Signature`), with
-retries; `GET /v1/clients/self` (the client) and `GET /v1/admin/clients/<cli>` show `events {webhook, backlog, dropped, failures, last_error}`.
+External systems ([docs/control-plane/api/clients/](../docs/control-plane/api/clients/), which owns the routes and their checks):
+- **The operator's:** `POST /v1/admin/clients {name, grant}` (answers the token once: `nest_cli_<id>_<secret>`) ·
+  `GET /v1/admin/clients` · `GET|PATCH /v1/admin/clients/<cli> {grant}` · `POST /v1/admin/clients/<cli>/rotate` ·
+  `DELETE /v1/admin/clients/<cli>` (409 while its subtree lives) · `GET /v1/admin/clients/<cli>/secrets`. A grant is
+  `{cells, credentials, mcp_urls, secrets, inject_hosts, egress_hosts, max_agents, max_sandboxes}` (`mcp_urls` is ignored;
+  a stored grant's GitHub fields are dropped on read).
+- **With its token** a client calls the owner routes (`auth: "owner"` in `src/index.ts`) on its own subtree only (anything
+  else answers as an unknown id, 404), with `SpawnerOverrides`, and writes its catalog namespace
+  (`GET /v1/catalog`, `GET|PUT|DELETE /v1/catalog/{templates,capabilities}/<client-name>/<entry>`, and
+  `POST|GET|DELETE /v1/catalog/capabilities/<client-name>/<entry>/oauth` with its own public
+  `GET /v1/oauth/clients/<cli>.json` and `GET /v1/oauth/callback/<cli>`).
+- **Its own, with a client token only:** `GET /v1/clients/self`; its secrets (`src/lib/client-secrets.ts`),
+  `PUT|DELETE /v1/clients/self/secrets/<name> {value, description?, expires_at?}` and `GET /v1/clients/self/secrets`
+  (never a value); its webhook, `PUT /v1/clients/self/webhook {url}` (https; answers the signing secret once), to which
+  ClientDO POSTs its agents' and sandboxes' events, signed (`Nest-Signature`), with retries (`src/lib/client-events.ts`).
+- **Its sandboxes' additions,** in its templates, overrides, `POST /v1/sandboxes` and the live sandbox's client layer
+  (`GET|PUT /v1/sandboxes/<id>/client-policy {egress?, inject?, env?, guards?}`): injection bindings naming its secrets
+  within `inject_hosts`, egress rules within `egress_hosts`, env, and request guards that only refuse
+  (`src/lib/client-egress.ts`, `src/lib/sandbox-env.ts`, `src/lib/client-guards.ts`).
+- **Its agents' timers** (`src/lib/timers.ts`): `GET /v1/agents/<id>/timers`, `DELETE /v1/agents/<id>/timers/<name>`.
 
 ## Secrets and vars
 
@@ -160,88 +166,70 @@ retries; `GET /v1/clients/self` (the client) and `GET /v1/admin/clients/<cli>` s
 | `AWS_CELL_CREDENTIALS` | Secret: JSON object of cell → `{access_key_id, secret_access_key}` of `nest-<cell>-control-plane` (STONITH, the autoscaler, KMS). Without an entry the cell has no AWS access (no global fallback): STONITH waits for the host to fence, or for an operator |
 | `PUBLIC_BASE_URL`, `HOST_TOKEN_TTL_MS`, `PROXY_CA_TTL_MS` | See `wrangler.jsonc` |
 | `CELLS` | Optional comma-separated list of valid cells; when set, requests for other cells are refused |
+| `SANDBOX_SUSPEND_IDLE_MS`, `SANDBOX_IDLE_TTL_MS` | A running sandbox with no agent working is suspended after the first (default 11 min); one without its own idle TTL is destroyed after dormant for the second (default 1 day; a cell's `sandbox_idle_ttl_ms` wins) |
+| `CLIENT_WEBHOOK_TIMEOUT_MS` | One delivery to a client's webhook (default 10000); tests shorten it |
 | `SANDBOX_RETENTION` | Generation retention (`src/lib/retention.ts`; docs/sandbox/state/#retention): `on` (the default: marks generations `deleting` and non-source memory unrooted; GC's first run after it turns on is dry) or `off` (an emergency stop) |
 | `ALLOW_LOOPBACK_MCP` | `1` lets an mcp capability name a loopback URL (`http://127.0.0.1:…`): tests and local dev (the e2e harness) only; never set in a deploy |
 | `ALLOW_LOOPBACK_BROKERED` | `1` lets an http profile name a loopback URL: tests and local dev only; never set in a deploy |
 | `BROKERED_TIMEOUT_MS` | One brokered request's budget (default 30000) |
 | `MCP_CALL_TIMEOUT_MS`, `MCP_LIST_TIMEOUT_MS` | The MCP proxy's budget for one forwarded `tools/call` (default 45000) and the connector's for listing one server's tools, `initialize` included (default 4000) |
 | `MCP_ADMIT_WAIT_MS`, `MCP_RELIST_MS` | How long an MCP call waits for a slot on its server (default 10000), and how often a connector lists again while brains use its list (default 60000) |
-| `NEST_DOMAIN`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_TUNNEL_API_TOKEN` | Per-host tunnels (`src/lib/cloudflare.ts`): with all three set, a sandbox host's enrollment creates a Cloudflare Tunnel `<label>-<host>`, its ingress to the gateway on loopback and a proxied CNAME `<host>-gw-<label>.<zone>`, and `resolve` targets `wss://` that hostname (a tunnel host that serves none is not ready, never its loopback `gateway_url`). `NEST_DOMAIN` also names previews (`<port>-<sandbox>-preview-<label>.<zone>`) and share links (`<token>-share-<label>.<zone>`). The token needs Account › Cloudflare One Connector: cloudflared › Edit and Zone › DNS › Edit. Unset: no tunnels; `resolve` uses the host's own `gateway_url`, and preview names use `nest.localhost` |
-| `AWS_CELLS` | Per-cell AWS settings, written by the cell stacks: JSON object of cell → `{region, launch_template_id, subnet_ids, instance_types, spot?, max_hosts?, idle_grace_ms?, enroll_timeout_ms?, sandbox_reserve_mib?, max_sandboxes_per_host?, proxy_root_key_arn?, brain?}` (`src/lib/cells.ts`); `brain` is the brain hosts' `{launch_template_id, instance_types, spot?, max_hosts?, idle_grace_ms?, max_brains_per_host?}`. A cell without an entry is never scaled, and one without `brain` launches no brain host |
+| `NEST_DOMAIN`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_TUNNEL_API_TOKEN` | Per-host tunnels (`src/lib/cloudflare.ts`): with all three set, a sandbox host's enrollment creates a Cloudflare Tunnel `<label>-<host>`, its ingress to the gateway on loopback and a proxied CNAME `<host>-gw-<label>.<zone>`, and `resolve` targets `wss://` that hostname (a tunnel host that serves none is not ready, never its loopback `gateway_url`). `NEST_DOMAIN` also names previews (`<port>-<sandbox>-preview-<label>.<zone>`) and share links (`<port>-<sandbox>-share-<label>.<zone>`, signed in the query). The token needs Account › Cloudflare One Connector: cloudflared › Edit and Zone › DNS › Edit. Unset: no tunnels; `resolve` uses the host's own `gateway_url`, and preview names use `nest.localhost` |
+| `AWS_CELLS` | Per-cell AWS settings, written by the cell stacks: JSON object of cell → `{region, launch_template_id, subnet_ids, instance_types, on_demand_types?, spot?, max_hosts?, idle_grace_ms?, enroll_timeout_ms?, sandbox_reserve_mib?, max_sandboxes_per_host?, memory_commit_pct?, instance_memory_mib?, host_reserve_mib?, proxy_root_key_arn?, sandbox_idle_ttl_ms?, brain?}` (`src/lib/cells.ts`); `brain` is the brain hosts' `{launch_template_id, instance_types, on_demand_types?, spot?, max_hosts?, idle_grace_ms?, max_brains_per_host?}`. A cell without an entry is never scaled, and one without `brain` launches no brain host |
 
 Secret values exist only in BrokerDO. Command bodies stored in FleetDO (and its resend queue) carry
 `$nest-secret:<name>` references, resolved when the command is sent to a host.
 
 ## Known gaps
 
-- **The two-system split** (`docs/architecture/`): the control plane's side of the seam is built: BrokerDO holds
-  the per-cell binding signing key (`binding_key:<cell>`, a P-256 private JWK; `signBinding`, `bindingPublicKeys`),
-  FleetDO sends `binding_key` after every hello and records each host's `gateway_url`, SandboxDO configures agent
-  slots with `agent_attach`/`agent_detach` and answers `resolve` with a `HandsTarget` only once the slot's result
-  is in, AgentDO answers `hands_resolve` on the session channel, and `POST /v1/sandboxes/:id/resolve` serves a
-  person or a test harness. Per-host tunnels: FleetDO creates one at a sandbox host's enrollment (`tunnel_id`,
-  `tunnel_hostname`, `dns_record_id` on the host's row; the tunnel token goes to the host and is kept nowhere
-  else), is the authority for the name but advertises `wss://<tunnel_hostname>` only while the host reports its
-  tunnel `connected` (`hello.tunnel` and the `tunnel_state` event, kept in `tunnel_state`): `connecting` makes
-  `resolve` answer `sandbox_not_ready` (the runner retries), and `none` (an old nestd, no cloudflared) falls back
-  to the hello URL with an error logged (reachable only from the same machine, as on the harness). A tunnel
-  target without `access:gateway` is refused (500, not retryable) rather than minted for the edge to reject.
-  FleetDO deletes the tunnel and record on every path that marks a host dead, and a daily `tunnel_sweep` alarm
-  deletes leaks. A proof (enrollment token or instance identity) already used by a host that never said hello
-  enrolls again (that host dies and its tunnel goes): a lost enrollment answer does not brick the instance. A
-  Cloudflare 401/403 at enrollment (the API token revoked or short of a permission) enrolls the host without a
-  tunnel and logs it, so a bad token does not burn instances through the enroll timeout. The account is shared (other cells, other deployments, tunnels
-  made by hand), so the sweep deletes only tunnels and records this cell recorded in `tunnels_created` before its
-  first Cloudflare call, for a host that is dead or never got a row within an hour; every other nest-shaped name
-  is counted as `unknown` and logged. `resolve` carries the Access service token only when the host has a tunnel,
-  never because a URL happens to be `wss://`. A sandbox host enrolled before this change has no tunnel until it
-  re-enrolls (a new instance). Host kinds: `HostKind` is `sandbox | brain`; `HostRole` names on the wire and in
-  storage stay `burst | controller` this release, with the new names read too (`hostKind`, `roleName`;
-  expand/contract, `dev/deploy.md`). Every brain starts on a brain host with room (`FleetDO.placeBrain`,
-  deciding through the pure `pickBrainHost` in `src/lib/placement.ts`: the agent's previous brain host, else the
-  fullest; capacity in brains, `brain.max_brains_per_host` or 2 per vCPU, enforced by `issueCommands`),
-  never on a sandbox host (`issueCommands` refuses one there); with none the start waits and FleetDO launches a brain host from the
-  cell's `brain` section of `AWS_CELLS`, retiring one after `brain.idle_grace_ms` with no brain (`scaleUpPlan`,
-  `idleStep`; `test/brain-hosts.test.ts`). A brain host enrolls without a proxy CA. AgentDO issues an agent
-  epoch per start (a sandbox move doesn't restart a brain), and `agent_start.hands` carries the sandbox id only
-  (the runner fetches its target). Not built: key rotation, the three desired versions, and gentle drains.
-- **Generation retention** (`docs/sandbox/state/#restore-sources`, `#retention`; `src/lib/retention.ts`, pure): the one
-  `isRestoreSource` predicate, the placement pin, the retention tiers and the bounded turn ends, `deleting` generations
-  and the GC roots they leave; SandboxDO's `retention` deadline applies it, behind `SANDBOX_RETENTION`. Not built: fork pins.
+- **The two-system split** (`docs/architecture/`): the control plane's side of the seam is built.
+  - BrokerDO holds each cell's binding signing key (`binding_key:<cell>`; `signBinding`, `bindingPublicKeys`); FleetDO sends
+    `binding_key` after every hello; SandboxDO configures slots (`agent_attach`/`agent_detach`) and answers `resolve` only once
+    the slot's result is in; AgentDO answers `hands_resolve`; `POST /v1/sandboxes/:id/resolve` serves a person or a harness.
+  - Per-host tunnels: FleetDO creates one at a sandbox host's enrollment, advertises it only while the host reports it
+    `connected`, deletes it on every path that marks a host dead, and sweeps leaks daily, touching only tunnels this cell
+    recorded creating ([FleetDO](../docs/control-plane/durable-objects/fleet/)).
+  - Host kinds: `HostKind` is `sandbox | brain`; `HostRole` names on the wire and in storage stay `burst | controller` this
+    release, with the new names read too (`hostKind`, `roleName`; expand/contract, `dev/deploy.md`).
+  - Every brain starts on a brain host with room (`FleetDO.placeBrain` over the pure `pickBrainHost` in `src/lib/placement.ts`),
+    never on a sandbox host; with none the start waits and FleetDO launches one from the cell's `brain` section
+    (`test/brain-hosts.test.ts`). AgentDO issues an agent epoch per start, and `agent_start.hands` carries the sandbox id only.
+  - Not built: key rotation, the three desired versions, and gentle drains.
+- **Generation retention** (`docs/sandbox/state/#restore-sources`, `#retention`; `src/lib/retention.ts`, pure): built, behind
+  `SANDBOX_RETENTION`. Not built: fork pins.
 - **Agent lifetimes** (`docs/agents/#lifetimes`, `src/lib/lifetimes.ts`): `agent_spawn`, `agent_stop` and `exit`; ephemeral
-  agents; an end's cascade, turn drop, sandbox release (`SandboxDO.release`) and record pruning; sandboxes' idle TTL. An
-  operator's plain stop is unchanged (its next input lifts it) and keeps the agent's slot; `POST /v1/agents/<id>/stop
-  {end: true, destroy_sandbox?}` ends it for good. `GET /v1/agents/<id>/children` lists what it spawned. Not built:
-  adoption and parking, budgets (fixed depth and live-children caps stand in), agent events delivered to owners.
-- **Removed** (microkernel, `docs/README.md` principle 9): the task ledger (stage 1), channels (stage 2: ChannelDO's
-  logic, the channel tools and capabilities, subscriptions and wakes, agent and sandbox events, `/v1/admin/channels`)
-  and workstreams (stage 3: WorkstreamDO's logic and routes, `notify`/`ask`/`emit`, `escalate_to`, `subscribe`).
-  Their classes stay declared as stubs until stage 4. For one release the control plane still writes and sends a
-  `ws_` value (records, `sandbox_create`, `agent_start`) for the previous release's hosts, runners and rollback.
-- **Behind the design** (`docs/agents/`): grants with attenuation,
-  capability sources (`api`) and parameters, and labels aren't built.
-  Templates and capabilities are data (CatalogDO), an agent stores its expanded spec and `owner`, and nothing
-  decides on a role; `agent_start.role` and `ToolDef.roles` are still sent for one release. Taint is a conservative stand-in (an agent with hands or a web built-in, or one another agent's
-  possibly tainted text reached, is tainted). The sink gate covers remote MCP tools, brokered actions and `egress_policy`; budgets and the hands journal aren't built.
-  Session bytes are acked after the R2 put and flushed every 5 s, where the design acks on the SQLite
-  commit and flushes at turn boundaries. The contract changes are listed in `docs/interfaces/README.md`.
-- **Built: placement** packs (`test/placement.test.ts`): on regular pages by `memory_mib_free` with a per-sandbox
-  reserve and an optional per-host cap, on a hugepage host by the pool; an empty host always takes one.
-- **Platform tools without implementations** return `not_implemented`: `fork_sandbox`,
-  `attach`, `checkpoint`, and the seeded `management` and `memory` capabilities' tools.
-- **Metrics** (`docs/control-plane/metrics/`): no Analytics Engine writes or `metrics_query`. Built: `/v1/health` makes one read-only round trip to each DO class (`src/lib/health.ts`).
-- **Catalogs seeded before this release** keep `delegate`, `spawn_agent` and `kill` in `management` (ignored on expansion: the registry no longer has them), get the `spawning` capability without a template listing it, and the old `worker` (`subagents`, `TodoWrite`, `Task`, `WebSearch`) until the operator edits them; a new catalog gets the design's (`docs/control-plane/durable-objects/catalog/`).
-- **Security design** (`docs/control-plane/api/`, `docs/sandbox/networking/egress/tls/`): one `ADMIN_TOKEN` stands in for scoped, hashed operator tokens; there's no revocation counter; the CSR shape isn't enforced; BrokerDO audits API clients' secret pushes and MCP OAuth only (not static secret pushes or binding mints).
-- **Lifecycle design** (`docs/control-plane/durable-objects/sandbox/`): typed placement claims, loss records, fork pins, the pause tier and restore-ABI sets aren't built. Built: idle suspend (`SANDBOX_SUSPEND_IDLE_MS`), lazy wake, eviction, the spot drain and dropping leases a restarted nestd doesn't report.
-- **Built:** the autoscaler, per host kind (`AWS_CELLS`: `RunInstances` from the cell's launch template, or the `brain` section's for brain hosts; idle retirement, enroll timeouts).
-- **Not built:** Cloudflare Access applications from the control plane (the `edge` inframe stack manages
-  them; the control plane only stores the service token), the preview/share Worker routes, the api-loop backend (deferred), budgets. Preview and
-  share URLs are already minted by the hostname rule (`sandbox.ts`), so nothing routes them yet.
-- **Host-side behavior is driven, not modeled.** The control plane issues create (including re-place
-  and reassign), destroy, fence, suspend (idle and spot drains), resume (lazy wake) and turn-end checkpoints;
-  fork, archive and drain are never sent.
-- **Commands aren't coalesced:** each `issueCommands` call is one `commands` batch, sent in seq order through the
-  host's send chain.
-- **Delivery semantics to know:** platform tool calls are at least once across an AgentDO eviction
-  (a call cut off mid-dispatch runs again when redelivered); a turn cut off by a brain restart comes
-  back as a `recovery` turn.
+  agents; an end's cascade, sandbox release and record pruning; sandboxes' idle TTL. An operator's plain stop keeps the
+  agent's slot and its next input lifts it; `POST /v1/agents/<id>/stop {end: true, destroy_sandbox?}` ends it for good.
+  Not built: adoption and parking, budgets (fixed depth and live-children caps stand in), agent events to the operator
+  (API clients get theirs).
+- **Removed** (microkernel, `docs/README.md` principle 9): the task ledger, channels and workstreams. Their classes are
+  deleted (migration `microkernel`). For one release the control plane still writes and sends a `ws_` value (records,
+  `sandbox_create`, `agent_start`) for the previous release's hosts and runners, and `ToolDef.roles` as `[]`.
+- **Behind the design** (`docs/agents/`): grants beyond `read_transcript` and `list` (and the `grant` tool), capability
+  sources (`api`) and parameters. Taint is a conservative stand-in (an agent with hands or a web built-in, or one another
+  agent's possibly tainted text reached, is tainted). The sink gate covers remote MCP tools, brokered actions and
+  `egress_policy`; budgets and the hands journal aren't built. Session bytes are acked after the R2 put and flushed every
+  5 s while working, where the design acks on the SQLite commit and flushes at turn boundaries. The contract changes are
+  listed in `docs/interfaces/README.md`.
+- **Platform tools without implementations** return `not_implemented`: `fork_sandbox`, `attach`, `checkpoint`, and the
+  seeded `management` and `memory` capabilities' tools.
+- **Metrics** (`docs/control-plane/metrics/`): not built. `/v1/health` makes one read-only round trip to each DO class
+  (`src/lib/health.ts`).
+- **Catalogs seeded before a seed step** keep their entries until the operator edits them (`docs/control-plane/durable-objects/catalog/`).
+- **Security design** (`docs/control-plane/api/`, `docs/sandbox/networking/egress/tls/`): one `ADMIN_TOKEN` stands in for
+  scoped, hashed operator tokens; there's no revocation counter; the CSR shape isn't enforced; BrokerDO doesn't audit
+  static secret pushes or binding mints.
+- **Lifecycle design** (`docs/control-plane/durable-objects/sandbox/`): typed placement claims, loss records, fork pins, the
+  pause tier and restore-ABI sets aren't built. Built: placement packing (`test/placement.test.ts`), idle suspend, lazy
+  wake, eviction, the spot drain, dropping leases a restarted nestd doesn't report, and the autoscaler per host kind
+  (`AWS_CELLS`).
+- **Not built:** Cloudflare Access applications from the control plane (the `edge` inframe stack manages them; the control
+  plane only stores the service token), the preview and share Worker routes (their URLs are minted, nothing routes
+  them), the api-loop backend (deferred).
+- **Host-side behavior is driven, not modeled.** The control plane issues create (including re-place and reassign),
+  destroy, fence, suspend (idle and spot drains), resume (lazy wake) and turn-end checkpoints; fork, archive and drain are
+  never sent.
+- **Commands aren't coalesced:** each `issueCommands` call is one `commands` batch, sent in seq order through the host's
+  send chain.
+- **Delivery semantics to know:** platform tool calls are at least once across an AgentDO eviction (a call cut off
+  mid-dispatch runs again when redelivered); a turn cut off by a brain restart comes back as a `recovery` turn.

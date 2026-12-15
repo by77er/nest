@@ -76,8 +76,8 @@ export type SandboxReport = z.output<typeof SandboxReport>;
 
 /**
  * The sandbox an agent's hands act in, by id only; the runner fetches the target with `hands_resolve`.
- * `epoch` is deprecated, for one release: a copy of `agent_start.epoch` for runners of the previous
- * release, which take their session epoch from it.
+ * `epoch` is deprecated: a copy of `agent_start.epoch` that earlier releases sent for runners that took
+ * their session epoch from it. It is parsed but no longer sent.
  */
 export const HandsBinding = z.object({ sandbox: SandboxId, epoch: Epoch.optional() });
 export type HandsBinding = z.output<typeof HandsBinding>;
