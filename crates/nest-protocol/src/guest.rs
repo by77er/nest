@@ -995,6 +995,23 @@ mod tests {
         out
     }
 
+    /// A number in a relayed CLI result reads back as written. The weekly fuzz (guest_control_json)
+    /// found these two: serde_json's default parser is not correctly rounded, so `1.8e+132` read
+    /// back one ulp low. The `float_roundtrip` feature (Cargo.toml) makes it exact.
+    #[test]
+    fn control_frame_numbers_round_trip_exactly() {
+        for x in [1.8e132_f64, 3.520541000000555e82] {
+            let wire = serde_json::json!({
+                "reply_to": 17,
+                "type": "cli_result",
+                "result": { "status": "ok", "data": { "n": x } },
+            });
+            let cf: ControlFrame = serde_json::from_value(wire).unwrap();
+            let back: ControlFrame = serde_json::from_slice(&serde_json::to_vec(&cf).unwrap()).unwrap();
+            assert_eq!(cf, back, "{x:e} changed on the way back");
+        }
+    }
+
     fn assert_covers(seen: BTreeSet<String>, expected: &[&str], what: &str) {
         let expected: BTreeSet<String> = expected.iter().map(|s| s.to_string()).collect();
         assert_eq!(seen, expected, "{what}: fixtures and coverage list differ");
