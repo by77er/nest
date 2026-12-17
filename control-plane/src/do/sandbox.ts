@@ -989,7 +989,7 @@ export class SandboxDO extends DurableObject<Env> {
     await this.deadlines.clear("expiry");
     await this.deadlines.clear("retention");
     const broker = this.env.BROKER.get(this.env.BROKER.idFromName("broker"));
-    // A BrokerDO of the previous release lacks it: the next notice to this sandbox answers `gone` and forgets it then.
+    // A defensive fallback: if the call fails, the next notice to this sandbox answers `gone` and forgets it then.
     await broker.forgetClientSecretSandbox(before.sandbox).catch((e: unknown) =>
       console.warn(`sandbox ${before.sandbox}: BrokerDO didn't forget its client secrets; a notice will`, e));
   }

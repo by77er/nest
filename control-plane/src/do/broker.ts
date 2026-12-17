@@ -7,6 +7,7 @@ import { generateBindingKey, importPrivateJwk, signBinding as signBindingToken }
 import { CLIENT_OAUTH_PREFIX, clientOAuthClientPrefix, isClientMcpAuth, oauthUrls, clientOAuthEntryPrefix, clientOAuthRef, clientOfRef, type OAuthAudit, type OAuthStatus, OAuthStore, parseClient, type ServerRevocation, type StartAnswer, type StartInput } from "../lib/mcp-auth";
 import { b64url, bytesToB64, NestError, newId } from "../lib/util";
 import { isClientId } from "../lib/clients";
+import { dropLegacyGithubTables } from "./broker-legacy-github";
 import { CLIENT_SECRET_PREFIX, clientSecretKey } from "../lib/client-secrets";
 import { credentialFor, type CredentialPrincipal } from "../lib/credentials";
 import { BINDING_VERSION, type BindingClaims, type BindingKey } from "../protocol/gateway";
@@ -23,15 +24,6 @@ const SECRET_PUSH_BATCH = 50;
 /** Tries per notice: 1 s, doubling, about 8.5 minutes in all; past them the sandbox's 15-minute push carries the change. */
 const SECRET_PUSH_ATTEMPTS = 10;
 const secretPushBackoff = (attempts: number) => 1000 * 2 ** (attempts - 1);
-/**
- * The tables the kernel's GitHub minting kept (installation tokens, installations, the App's identity, repo owners,
- * accounts and logins, lookup budgets) and the tokens it minted for sandboxes (`injections`): dropped at each start
- * (phase C5; docs/control-plane/durable-objects/broker/).
- */
-const LEGACY_GITHUB_TABLES = [
-  "github_tokens", "github_installations", "github_repo_owners", "github_installation_accounts", "github_account_logins",
-  "github_lookup_budget", "github_account_repos", "github_app_installations", "github_app_identity", "injections",
-];
 /** One notice's call to its SandboxDO: past this it counts as failed, so one hung sandbox can't hold the alarm run, and every notice queued behind it. */
 export const SECRET_PUSH_CALL_TIMEOUT_MS = 10_000;
 
@@ -92,14 +84,8 @@ export class BrokerDO extends DurableObject<Env> {
     if (isHealthInstance(ctx, env.BROKER)) return;
     this.sql.exec(`CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL,
       expires_ms INTEGER, updated_ms INTEGER NOT NULL)`);
-    // The tables of the kernel's GitHub minting go (phase C5, dev/rollout/2026-12-17-drop-kernel-github-tables.md):
-    // nothing has read or written them since it went (2026-11-15). The `inject:<binding>:<sandbox>` secrets that
-    // `injections` still names go first, as every start since then did, so an operator's static binding of that
-    // name never resolves to a token minted before, for a BrokerDO that hasn't started since.
-    if (this.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'injections'").toArray().length) {
-      this.sql.exec("DELETE FROM secrets WHERE name IN (SELECT 'inject:' || binding || ':' || sandbox FROM injections)");
-    }
-    for (const table of LEGACY_GITHUB_TABLES) this.sql.exec(`DROP TABLE IF EXISTS ${table}`);
+    // The tables of the kernel's GitHub minting go (phase C5): broker-legacy-github.ts, the one drop here.
+    dropLegacyGithubTables(this.sql);
     // API clients' secrets (docs/control-plane/api/clients/#secrets): what anyone may see of each. The
     // value is the secret `client-secret:<client>:<name>`, which only `secrets_update` resolves.
     this.sql.exec(`CREATE TABLE IF NOT EXISTS client_secrets (client TEXT NOT NULL, name TEXT NOT NULL, description TEXT, size INTEGER NOT NULL,

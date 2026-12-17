@@ -100,5 +100,5 @@ patterns = ['(?i)\bALTER\s+TABLE\b.*\bRENAME\b', '(?i)^[\s"\x27\x60+]*RENAME\s+(
 files = ["control-plane/src/**"]
 allow = [
   "control-plane/src/do/fleet-rekey.ts",  # host_agents rekeyed by (agent, host) on 2026-10-26 (#30): the recorded exception
-  "control-plane/src/do/broker.ts",  # phase C5, 2026-12-17: the kernel's GitHub minting tables, read by nothing since 2026-11-15 (dev/rollout/2026-12-17-drop-kernel-github-tables.md)
+  "control-plane/src/do/broker-legacy-github.ts",  # phase C5, 2026-12-17: the kernel's GitHub minting tables, read by nothing since 2026-11-15 (dev/rollout/2026-12-17-drop-kernel-github-tables.md)
 ]
