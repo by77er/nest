@@ -9,6 +9,7 @@ mirroring `crates/nest-protocol`). Every fixture in `protocol/fixtures/control/`
 | `src/index.ts` | Worker: enrollment, WebSocket routing (host-token auth), signed blob URLs, admin API |
 | `src/do/fleet.ts` | **FleetDO** (one per cell): enrollment, fleet channel, leases, expiry, STONITH, placement, commands |
 | `src/do/fleet-rekey.ts` | The one schema change that renames and drops (`host_agents` rekeyed by `(agent, host)`), fenced to this file (docs/control-plane/#upgrades) |
+| `src/do/broker-legacy-github.ts` | BrokerDO's drop of the kernel's GitHub minting tables at start (phase C5), fenced to this file (docs/control-plane/#upgrades) |
 | `src/do/sandbox.ts` | **SandboxDO**: epoch, commit compare-and-set, generations, layered policy and expiring grants, idle refcount, ports |
 | `src/do/agent.ts` | **AgentDO**: session channel, segments to R2 (acked after the put), turns, inbox, interrupts, hook caches, tool relay, the sink gate (`src/lib/sinks.ts`), the MCP client of its mcp capabilities (`src/lib/mcp-proxy.ts` over `src/lib/mcp.ts`; docs/agents/capabilities/mcp/), brokered actions and their journal (`src/lib/brokered.ts`; docs/agents/capabilities/brokered/), `egress_policy`, and the grants it holds, checked down their chain for `read_transcript` and `list` (`src/lib/grants.ts`, pure but for the chain's two lookups; docs/agents/tools/#grants) |
 | `src/do/mcp-connector.ts` | **McpConnectorDO**: one per remote MCP server and credential: the shared tool list, change notices to agents, call admission (docs/control-plane/durable-objects/mcp-connector/) |

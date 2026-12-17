@@ -95,20 +95,6 @@ describe("specs and templates", () => {
 });
 
 describe("a sandbox", () => {
-  it("drops what a release before this one kept to mint from (its agents' repos, the push opt-ins, the read-token flag) at its next start", async () => {
-    const { sandbox } = await placed();
-    const stub = sandboxStub(sandbox);
-    const keys = ["agent_repos", "agent_read_repos", "github_push", "agent_github_push", "read_token"];
-    await runInDurableObject(stub, (_i: SandboxDO, st) => {
-      for (const k of [...keys, "agent_inject"]) st.storage.sql.exec("INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)", k, JSON.stringify({ agt_x: ["acme/app"] }));
-      new SandboxDO(st as never, env as never);
-      const left = st.storage.sql.exec<{ key: string }>(`SELECT key FROM kv WHERE key IN (${[...keys, "agent_inject"].map(() => "?").join(", ")})`, ...keys, "agent_inject")
-        .toArray().map((r) => r.key);
-      // Only the generic key stays (its own reader, `clientInjections`, ignores an agent not attached).
-      expect(left).toEqual(["agent_inject"]);
-    });
-  });
-
   it("an operator layer a Worker of the previous release hands it with them is refused if they grant anything, else stored without them", async () => {
     const { sandbox } = await placed();
     const stub = sandboxStub(sandbox);
@@ -132,23 +118,39 @@ describe("a sandbox", () => {
     expect(update.policy.guards).toEqual([mine]);
   });
 
-  it("a token a release before this one minted for it never resolves under an operator binding of the same name: BrokerDO forgets them all at its start", async () => {
+  it("BrokerDO drops the kernel's GitHub tables at its start, and the minted tokens `injections` names go with them (phase C5)", async () => {
     const { sandbox, ws } = await placed();
     const b = `gh${rand()}`;
-    // What the previous release left: a minted token under the sandbox's most specific name, its row, and another
-    // sandbox's (one not placed, say); then BrokerDO starts on this release.
+    // What a BrokerDO that hasn't started since the minting went still holds: a minted token under the sandbox's
+    // most specific name and its row, another sandbox's (one not placed, say), a cached installation token, and an
+    // operator's own static value under a sandbox's name.
     await broker().putSecret(`inject:${b}:${sandbox}`, "minted-token-value", Date.now() + 3_600_000);
     await broker().putSecret(`inject:${b}:sbx_unplaced`, "minted-token-value", Date.now() + 3_600_000);
     await broker().putSecret(`inject:${b}:sbx_static`, "an operator's own static value");
+    const tables = [
+      "github_tokens", "github_installations", "github_repo_owners", "github_installation_accounts", "github_account_logins",
+      "github_lookup_budget", "github_account_repos", "github_app_installations", "github_app_identity", "injections",
+    ];
+    const present = (st: DurableObjectState) =>
+      st.storage.sql.exec<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${tables.map(() => "?").join(", ")})`, ...tables)
+        .toArray().map((r) => r.name);
     await runInDurableObject(broker(), (_i, st) => {
+      // The previous release's schema (what its constructor created), with its rows.
+      st.storage.sql.exec(`CREATE TABLE IF NOT EXISTS injections (sandbox TEXT NOT NULL, binding TEXT NOT NULL, source TEXT NOT NULL,
+        covers TEXT NOT NULL, expires_ms INTEGER NOT NULL, minted_ms INTEGER NOT NULL, PRIMARY KEY (sandbox, binding))`);
+      st.storage.sql.exec(`CREATE TABLE IF NOT EXISTS github_tokens (key TEXT PRIMARY KEY, token TEXT NOT NULL, expires_ms INTEGER NOT NULL,
+        installation INTEGER NOT NULL, minted_ms INTEGER NOT NULL)`);
+      st.storage.sql.exec("CREATE TABLE IF NOT EXISTS github_installations (repo TEXT PRIMARY KEY, installation INTEGER NOT NULL, fetched_ms INTEGER NOT NULL)");
       for (const s of [sandbox, "sbx_unplaced"]) {
         st.storage.sql.exec("INSERT OR REPLACE INTO injections (sandbox, binding, source, covers, expires_ms, minted_ms) VALUES (?, ?, 'k', '[]', ?, 0)",
           s, b, Date.now() + 3_600_000);
       }
       st.storage.sql.exec("INSERT OR REPLACE INTO github_tokens (key, token, expires_ms, installation, minted_ms) VALUES ('k', 'cached-token', ?, 1, 0)", Date.now() + 3_600_000);
       new BrokerDO(st as never, env as never);
-      // The installation tokens it cached go too: nothing reads them now.
-      expect(st.storage.sql.exec("SELECT 1 FROM github_tokens").toArray()).toEqual([]);
+      expect(present(st)).toEqual([]);
+      // A second start finds nothing to drop.
+      new BrokerDO(st as never, env as never);
+      expect(present(st)).toEqual([]);
     });
     // The operator's own static binding of that name, and its value.
     await broker().putSecret(`inject:${b}`, "operator-value");
@@ -160,8 +162,9 @@ describe("a sandbox", () => {
     expect(secrets).toEqual([{ binding: b, value: "operator-value" }]);
     await runInDurableObject(broker(), (_i, st) => {
       expect(st.storage.sql.exec("SELECT 1 FROM secrets WHERE name = ?", `inject:${b}:${sandbox}`).toArray()).toEqual([]);
-      expect(st.storage.sql.exec("SELECT 1 FROM injections WHERE sandbox = ?", sandbox).toArray()).toEqual([]);
     });
+    // A SandboxDO of the previous release still calls `forgetInjections` at a destroy: it answers.
+    await expect(broker().forgetInjections(sandbox)).resolves.toBeUndefined();
   });
 
   it("static injection secrets are keyed by sandbox first, then the old workstream key, then the binding", async () => {
