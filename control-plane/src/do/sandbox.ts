@@ -128,13 +128,6 @@ const LAYER_KEY = "ws_layer";
 const OWN_INJECT = "client_inject";
 /** Each attached agent's client injection bindings. */
 const AGENT_INJECT = "agent_inject";
-/**
- * What nest's own GitHub tokens were minted from, kept by the release before (each attached agent's push
- * allowlist and read-only repos, the push token's opt-ins, its own and its agents', and the read-token
- * flag). Nothing reads them now; dropped at each start (`constructor`), so a rollback finds none to mint from
- * (dev/rollout/2026-11-15-kernel-github-minting.md).
- */
-const REPO_TOKEN_KEYS = ["agent_repos", "agent_read_repos", "github_push", "agent_github_push", "read_token"];
 /** A sandbox with client bindings pushes their secrets again this often, so a changed or deleted value reaches its proxy. */
 const CLIENT_SECRET_REFRESH_MS = 15 * 60_000;
 /** Failed pushes of a changed client secret in a row (`client_secrets`), for its backoff. */
@@ -383,7 +376,6 @@ export class SandboxDO extends DurableObject<Env> {
       expires_ms INTEGER NOT NULL)`);
     this.deadlines = new Deadlines(this.sql, ctx.storage);
     this.outbox = new ClientOutbox(this.sql);
-    this.sql.exec(`DELETE FROM kv WHERE key IN (${REPO_TOKEN_KEYS.map(() => "?").join(", ")})`, ...REPO_TOKEN_KEYS);
   }
 
   /** `sandbox_create` commands whose failure a `commandFailed` call is handling now (in memory: a reset ends the call). */
@@ -997,9 +989,7 @@ export class SandboxDO extends DurableObject<Env> {
     await this.deadlines.clear("expiry");
     await this.deadlines.clear("retention");
     const broker = this.env.BROKER.get(this.env.BROKER.idFromName("broker"));
-    await broker.forgetInjections(before.sandbox);
-    // Not inside `forgetInjections`. A BrokerDO of the previous release lacks it:
-    // the next notice to this sandbox answers `gone` and forgets it then.
+    // A BrokerDO of the previous release lacks it: the next notice to this sandbox answers `gone` and forgets it then.
     await broker.forgetClientSecretSandbox(before.sandbox).catch((e: unknown) =>
       console.warn(`sandbox ${before.sandbox}: BrokerDO didn't forget its client secrets; a notice will`, e));
   }

@@ -8,7 +8,6 @@ import { CLIENT_OAUTH_PREFIX, clientOAuthClientPrefix, isClientMcpAuth, oauthUrl
 import { b64url, bytesToB64, NestError, newId } from "../lib/util";
 import { isClientId } from "../lib/clients";
 import { CLIENT_SECRET_PREFIX, clientSecretKey } from "../lib/client-secrets";
-import { addColumn } from "../lib/stored";
 import { credentialFor, type CredentialPrincipal } from "../lib/credentials";
 import { BINDING_VERSION, type BindingClaims, type BindingKey } from "../protocol/gateway";
 import { ErrorCodes, type InjectionSecret } from "../protocol/model";
@@ -24,6 +23,15 @@ const SECRET_PUSH_BATCH = 50;
 /** Tries per notice: 1 s, doubling, about 8.5 minutes in all; past them the sandbox's 15-minute push carries the change. */
 const SECRET_PUSH_ATTEMPTS = 10;
 const secretPushBackoff = (attempts: number) => 1000 * 2 ** (attempts - 1);
+/**
+ * The tables the kernel's GitHub minting kept (installation tokens, installations, the App's identity, repo owners,
+ * accounts and logins, lookup budgets) and the tokens it minted for sandboxes (`injections`): dropped at each start
+ * (phase C5; docs/control-plane/durable-objects/broker/).
+ */
+const LEGACY_GITHUB_TABLES = [
+  "github_tokens", "github_installations", "github_repo_owners", "github_installation_accounts", "github_account_logins",
+  "github_lookup_budget", "github_account_repos", "github_app_installations", "github_app_identity", "injections",
+];
 /** One notice's call to its SandboxDO: past this it counts as failed, so one hung sandbox can't hold the alarm run, and every notice queued behind it. */
 export const SECRET_PUSH_CALL_TIMEOUT_MS = 10_000;
 
@@ -84,38 +92,14 @@ export class BrokerDO extends DurableObject<Env> {
     if (isHealthInstance(ctx, env.BROKER)) return;
     this.sql.exec(`CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL,
       expires_ms INTEGER, updated_ms INTEGER NOT NULL)`);
-    // The tables of the kernel's GitHub minting, gone since (docs/control-plane/durable-objects/broker/):
-    // read and written by nothing here (`injections` aside, which this constructor empties), still created
-    // for the previous release after a rollback, and dropped in a later release. Installation tokens, by
-    // repo and permissions:
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS github_tokens (key TEXT PRIMARY KEY, token TEXT NOT NULL, expires_ms INTEGER NOT NULL,
-      installation INTEGER NOT NULL, minted_ms INTEGER NOT NULL)`);
-    // Installations, by repo alone:
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS github_installations (repo TEXT PRIMARY KEY, installation INTEGER NOT NULL, fetched_ms INTEGER NOT NULL)`);
-    // What owner-wide grant entries and clients' GitHub tokens kept (each repo's owner, each installation's
-    // account, each account's login and repos, each client's lookup budget):
-    this.sql.exec("CREATE TABLE IF NOT EXISTS github_repo_owners (repo TEXT PRIMARY KEY, owner_id INTEGER, fetched_ms INTEGER NOT NULL)");
-    this.sql.exec("CREATE TABLE IF NOT EXISTS github_installation_accounts (installation INTEGER PRIMARY KEY, account_id INTEGER NOT NULL)");
-    this.sql.exec("CREATE TABLE IF NOT EXISTS github_account_logins (account_id INTEGER PRIMARY KEY, login TEXT, fetched_ms INTEGER NOT NULL)");
-    this.sql.exec("CREATE TABLE IF NOT EXISTS github_lookup_budget (client TEXT PRIMARY KEY, window_ms INTEGER NOT NULL, used INTEGER NOT NULL)");
-    addColumn(this.sql, "github_account_logins", "failed", "INTEGER");
-    this.sql.exec("CREATE TABLE IF NOT EXISTS github_account_repos (account_id INTEGER PRIMARY KEY, body TEXT NOT NULL, fetched_ms INTEGER NOT NULL)");
-    // The App's installation on each repo, by the App and repo:
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS github_app_installations (app_id TEXT NOT NULL, repo TEXT NOT NULL, installation INTEGER NOT NULL,
-      fetched_ms INTEGER NOT NULL, PRIMARY KEY (app_id, repo))`);
-    // The App's identity:
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS github_app_identity (configured TEXT PRIMARY KEY, app_id INTEGER NOT NULL, slug TEXT,
-      expires_ms INTEGER NOT NULL)`);
-    // Sandboxes' minted tokens, one per (sandbox, binding); the value is the secret `inject:<binding>:<sandbox>`.
-    this.sql.exec(`CREATE TABLE IF NOT EXISTS injections (sandbox TEXT NOT NULL, binding TEXT NOT NULL, source TEXT NOT NULL,
-      covers TEXT NOT NULL, expires_ms INTEGER NOT NULL, minted_ms INTEGER NOT NULL, PRIMARY KEY (sandbox, binding))`);
-    // Nothing mints now: what a release before this one minted for sandboxes goes at each start, so an operator's
-    // static binding of the same name never resolves to one (`inject:<binding>:<sandbox>` is the most specific name
-    // it looks up), placed or not (dev/rollout/2026-11-15-kernel-github-minting.md).
-    this.sql.exec("DELETE FROM secrets WHERE name IN (SELECT 'inject:' || binding || ':' || sandbox FROM injections)");
-    this.sql.exec("DELETE FROM injections");
-    // The installation tokens it cached (live for up to an hour after the previous release): read by nothing now.
-    this.sql.exec("DELETE FROM github_tokens");
+    // The tables of the kernel's GitHub minting go (phase C5, dev/rollout/2026-12-17-drop-kernel-github-tables.md):
+    // nothing has read or written them since it went (2026-11-15). The `inject:<binding>:<sandbox>` secrets that
+    // `injections` still names go first, as every start since then did, so an operator's static binding of that
+    // name never resolves to a token minted before, for a BrokerDO that hasn't started since.
+    if (this.sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'injections'").toArray().length) {
+      this.sql.exec("DELETE FROM secrets WHERE name IN (SELECT 'inject:' || binding || ':' || sandbox FROM injections)");
+    }
+    for (const table of LEGACY_GITHUB_TABLES) this.sql.exec(`DROP TABLE IF EXISTS ${table}`);
     // API clients' secrets (docs/control-plane/api/clients/#secrets): what anyone may see of each. The
     // value is the secret `client-secret:<client>:<name>`, which only `secrets_update` resolves.
     this.sql.exec(`CREATE TABLE IF NOT EXISTS client_secrets (client TEXT NOT NULL, name TEXT NOT NULL, description TEXT, size INTEGER NOT NULL,
@@ -322,16 +306,10 @@ export class BrokerDO extends DurableObject<Env> {
   }
 
   /**
-   * Forget the tokens a release before this one minted for a sandbox (`injections`, and each one's secret
-   * `inject:<binding>:<sandbox>`): SandboxDO's destroy, here and in the release before. Nothing writes
-   * `injections` now (the constructor empties it); the table goes in a later release.
+   * Nothing to forget: the tables of the kernel's GitHub minting are gone (phase C5). Kept, answering at once,
+   * only for a SandboxDO of the previous release, whose destroy still calls it; the next release removes it.
    */
-  async forgetInjections(sandbox: string): Promise<void> {
-    for (const { binding } of this.sql.exec<{ binding: string }>("SELECT binding FROM injections WHERE sandbox = ?", sandbox).toArray()) {
-      this.sql.exec("DELETE FROM secrets WHERE name = ?", `inject:${binding}:${sandbox}`);
-    }
-    this.sql.exec("DELETE FROM injections WHERE sandbox = ?", sandbox);
-  }
+  async forgetInjections(_sandbox: string): Promise<void> {}
 
   // --- binding keys (docs/interfaces/gateway/) --------------------------------------------------
 
@@ -620,7 +598,7 @@ export class BrokerDO extends DurableObject<Env> {
     if (cur === null || cur > next) await this.ctx.storage.setAlarm(Math.max(next, 1));
   }
 
-  /** A destroyed sandbox asks for no client secret: SandboxDO's destroy, beside `forgetInjections`. */
+  /** A destroyed sandbox asks for no client secret: SandboxDO's destroy. */
   async forgetClientSecretSandbox(sandbox: string): Promise<void> {
     this.sql.exec("DELETE FROM client_secret_sandboxes WHERE sandbox = ?", sandbox);
     this.sql.exec("DELETE FROM client_secret_pushes WHERE sandbox = ?", sandbox);
