@@ -472,7 +472,7 @@
   },
   {
     "name": "timer_set",
-    "description": "Set a named timer. When it fires you get an input `Message from timer: timer \"<name>\" fired: <note>`, as an inbox message: during a turn it arrives in that turn; otherwise it starts a turn (and wakes you). Setting a name again replaces its timer. To wait, set a timer and end your turn: whichever comes first, an inbox message or the timer, wakes you. At least 10 s and at most 30 days ahead; at most 32 timers. With every_s it repeats at that interval (5 minutes to 30 days; at most 8 repeating) until you cancel it: a daily report, a weekly check-in. A repeating timer's input reads `timer \"<name>\" fired (repeats every <interval>; timer_cancel stops it): <note>`.",
+    "description": "Set a named timer. When it fires you get an input `Message from timer: timer \"<name>\" fired at <time> UTC: <note>` (the time it fired, e.g. 2026-12-19 07:00 UTC), as an inbox message: during a turn it arrives in that turn; otherwise it starts a turn (and wakes you). Setting a name again replaces its timer. To wait, set a timer and end your turn: whichever comes first, an inbox message or the timer, wakes you. At least 10 s and at most 30 days ahead; at most 32 timers. With every_s it repeats at that interval (5 minutes to 30 days; at most 8 repeating) until you cancel it: a daily report, a weekly check-in. A repeating timer's input reads `timer \"<name>\" fired at <time> UTC (repeats every <interval>; timer_cancel stops it): <note>`.",
     "input_schema": {
       "type": "object",
       "properties": {

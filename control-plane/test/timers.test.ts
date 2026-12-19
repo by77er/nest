@@ -7,7 +7,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { AgentDO } from "../src/do/agent";
 import { ClientOutbox } from "../src/lib/client-events";
-import { everyText, nextFiring, TimerStore, TIMERS_MAX, TIMERS_REPEATING_MAX } from "../src/lib/timers";
+import { everyText, nextFiring, timerFiredText, TimerStore, TIMERS_MAX, TIMERS_REPEATING_MAX } from "../src/lib/timers";
 import { adminJson, BASE, connectHost, nextCommands, runDue, uniqueCell, Ws } from "./helpers";
 
 const SESSION = "ses_5f0c1a2e-8b7d-4c3e-9a10-2f6d4b8e1c73";
@@ -52,6 +52,19 @@ async function fire(agent: string, name: string, at = Date.now() - 1) {
   await runDue(agentStub(agent));
 }
 
+/**
+ * A fired timer's text with its fire time (`fired at YYYY-MM-DD HH:MM UTC`) checked to be now, to the minute,
+ * and replaced by `<now>`: the time an agent woken by it reads is when it fired.
+ */
+function stamped(text: string): string {
+  const m = / fired at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) UTC/.exec(text);
+  expect(m, `no fire time in ${JSON.stringify(text)}`).not.toBeNull();
+  const at = Date.parse(`${m![1]!.replace(" ", "T")}:00Z`);
+  expect(Date.now() - at).toBeGreaterThanOrEqual(0);
+  expect(Date.now() - at).toBeLessThan(120_000);
+  return text.replace(m![0], " fired at <now>");
+}
+
 const traceTypes = (agent: string) => runInDurableObject(agentStub(agent), (inst: AgentDO) =>
   ((inst as any).traceRing.after(0, Date.now()).events as { type: string; name?: string }[]).filter((e) => e.type.startsWith("timer_")).map((e) => `${e.type}:${e.name}`));
 
@@ -66,7 +79,8 @@ describe("timers", () => {
     expect(at - Date.now()).toBeGreaterThan(590_000);
     await fire(s.agent, "check-ci");
     const run = await s.ws.next("run_turn");
-    expect(run.input).toEqual({ kind: "inbox", text: 'Message from timer: timer "check-ci" fired: look at CI' });
+    expect(run.input).toEqual({ kind: "inbox", text: expect.any(String) });
+    expect(stamped(run.input.text)).toBe('Message from timer: timer "check-ci" fired at <now>: look at CI');
     expect(await agentStub(s.agent).timers()).toEqual([]);
     // A second run of the alarm posts nothing more.
     await runDue(agentStub(s.agent));
@@ -82,7 +96,8 @@ describe("timers", () => {
     s.ws.send({ type: "ack", up_to: run.seq });
     await fire(s.agent, "nudge");
     const inbox = await s.ws.next("inbox");
-    expect(inbox.message).toMatchObject({ from: "timer", text: 'timer "nudge" fired: time\'s up', interrupt: false });
+    expect(inbox.message).toMatchObject({ from: "timer", interrupt: false });
+    expect(stamped(inbox.message.text)).toBe('timer "nudge" fired at <now>: time\'s up');
     expect(await s.ws.none("run_turn", 300)).toBe(true);
   });
 
@@ -92,7 +107,7 @@ describe("timers", () => {
     await fire(s.agent, "wake");
     const [start] = await nextCommands(s.host.ws, (c) => c.type === "agent_start" && c.agent === s.agent);
     expect(start).toMatchObject({ agent: s.agent, epoch: 1 });
-    expect((await agentStub(s.agent).turns()).map((t) => t.input.text)).toEqual(['Message from timer: timer "wake" fired: ']);
+    expect((await agentStub(s.agent).turns()).map((t) => stamped(t.input.text))).toEqual(['Message from timer: timer "wake" fired at <now>: ']);
   });
 
   it("lives in storage: a fresh instance over the same storage has it, armed", async () => {
@@ -115,7 +130,7 @@ describe("timers", () => {
     expect(timers).toEqual([expect.objectContaining({ name: "x", note: "new" })]);
     expect(timers[0]!.at_ms - Date.now()).toBeGreaterThan(7_000_000);
     await fire(s.agent, "x");
-    expect((await s.ws.next("run_turn")).input.text).toBe('Message from timer: timer "x" fired: new');
+    expect(stamped((await s.ws.next("run_turn")).input.text)).toBe('Message from timer: timer "x" fired at <now>: new');
     expect(await s.ws.none("run_turn", 300)).toBe(true);
   });
 
@@ -189,7 +204,7 @@ describe("timers", () => {
         delete i.postInbox;
       }
     });
-    expect((await s.ws.next("run_turn")).input.text).toBe('Message from timer: timer "again" fired: first');
+    expect(stamped((await s.ws.next("run_turn")).input.text)).toBe('Message from timer: timer "again" fired at <now>: first');
     expect(await agentStub(s.agent).timers()).toEqual([expect.objectContaining({ name: "again", note: "second" })]);
     const armed = await runInDurableObject(agentStub(s.agent), (_: AgentDO, st) =>
       st.storage.sql.exec("SELECT 1 FROM deadlines WHERE key = 'timer:again'").toArray().length);
@@ -261,7 +276,7 @@ describe("timers", () => {
 
     await fire(s.agent, "daily");
     const run = await s.ws.next("run_turn");
-    expect(run.input.text).toBe('Message from timer: timer "daily" fired (repeats every 1 day; timer_cancel stops it): post the digest');
+    expect(stamped(run.input.text)).toBe('Message from timer: timer "daily" fired at <now> (repeats every 1 day; timer_cancel stops it): post the digest');
     s.ws.send({ type: "ack", up_to: run.seq });
     // Still there, a day on, and armed for it.
     const [after] = await agentStub(s.agent).timers();
@@ -270,7 +285,9 @@ describe("timers", () => {
     expect(deadline).toBe(after!.at_ms);
     // Each firing is its own input (not deduplicated as the first): mid-turn, it joins the running turn.
     await fire(s.agent, "daily");
-    expect((await s.ws.next("inbox")).message).toMatchObject({ from: "timer", text: 'timer "daily" fired (repeats every 1 day; timer_cancel stops it): post the digest' });
+    const again = (await s.ws.next("inbox")).message;
+    expect(again).toMatchObject({ from: "timer" });
+    expect(stamped(again.text)).toBe('timer "daily" fired at <now> (repeats every 1 day; timer_cancel stops it): post the digest');
     expect(await traceTypes(s.agent)).toEqual(["timer_set:daily", "timer_fired:daily", "timer_fired:daily"]);
 
     expect((await call(s.ws, "timer_cancel", { name: "daily" })).content[0].text).toBe("Timer daily cancelled.");
@@ -290,7 +307,8 @@ describe("timers", () => {
       st.storage.sql.exec("UPDATE deadlines SET at = 0 WHERE key = 'timer:hourly'");
     });
     await runDue(agentStub(s.agent));
-    await s.ws.next("run_turn");
+    // Its input says when it fired (now), not when it was due: what time it is is what the agent needs.
+    expect(stamped((await s.ws.next("run_turn")).input.text)).toBe('Message from timer: timer "hourly" fired at <now> (repeats every 1 hour; timer_cancel stops it): ');
     expect(await s.ws.none("inbox", 300)).toBe(true);
     const [t] = await agentStub(s.agent).timers();
     expect(t!.at_ms).toBe(was + 3 * 3_600_000);
@@ -741,6 +759,12 @@ describe("repeating timers' arithmetic", () => {
     expect(nextFiring(1000, 300, 1300)).toBe(1600);
     expect(nextFiring(1000, 300, 2050)).toBe(2200);
     expect(nextFiring(1000, 300, 999)).toBe(1300);
+  });
+
+  it("a firing's input names the time it fired, in UTC to the minute", () => {
+    const at = Date.UTC(2026, 11, 19, 7, 0, 59, 999);
+    expect(timerFiredText("standup", "say hi", at)).toBe('timer "standup" fired at 2026-12-19 07:00 UTC: say hi');
+    expect(timerFiredText("daily", "", Date.UTC(2027, 0, 1, 23, 5), 86_400_000)).toBe('timer "daily" fired at 2027-01-01 23:05 UTC (repeats every 1 day; timer_cancel stops it): ');
   });
 
   it("says an interval as a person would", () => {
