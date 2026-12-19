@@ -234,7 +234,8 @@ export const LaunchConfig = z.object({
   compaction: Compaction.optional(),
   /**
    * The per-turn backstop (`--max-turns`): the most model calls one turn may make before Claude Code ends it.
-   * Absent: the runner's default (docs/agents/runner/). Bounds are `launchProblem`'s (lib/spec.ts).
+   * Stored absent, AgentDO sends `DEFAULT_MAX_TURNS` in `agent_start`; absent there (a Worker of the previous
+   * release), the runner's own default (docs/agents/runner/). Bounds are `launchProblem`'s (lib/spec.ts).
    */
   max_turns: z.number().int().optional(),
 });

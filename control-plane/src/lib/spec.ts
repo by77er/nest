@@ -635,10 +635,15 @@ export function launchProblem(launch: { model?: string; effort?: string; compact
 }
 
 /**
- * A launch's `max_turns`, the per-turn backstop (docs/agents/runner/): absent, the runner's default
- * (`claude::DEFAULT_MAX_TURNS`, 10,000) applies. A launch may lower it, or raise it tenfold; it stays a backstop.
+ * A launch's `max_turns`, the per-turn backstop (docs/agents/runner/): Claude Code turns (model calls) within
+ * one nest turn. AgentDO sends `DEFAULT_MAX_TURNS` in `agent_start` when the launch has none, so the default is
+ * the control plane's; the runner's own (`claude::DEFAULT_MAX_TURNS`, the same number) is only for a Worker of
+ * the previous release, which sends none. A launch may only lower it, and not below 100: it stays a backstop
+ * against a runaway loop, never a step budget that ends ordinary work, and no template writer (a client's
+ * included) can raise it.
  */
-export const MAX_TURNS = { min: 1, max: 100_000 } as const;
+export const DEFAULT_MAX_TURNS = 10_000;
+export const MAX_TURNS = { min: 100, max: DEFAULT_MAX_TURNS } as const;
 
 /**
  * A launch's compaction bounds (docs/agents/compaction/). The window is Claude Code's own range for

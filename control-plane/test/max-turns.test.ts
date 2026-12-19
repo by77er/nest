@@ -1,8 +1,8 @@
 // The per-turn backstop (docs/agents/runner/): a launch's optional `max_turns` is checked as the rest of the
-// launch is and reaches the brain in `agent_start`; without it the runner's default applies. A turn the
-// backstop ended completes like any other: nothing redoes it.
+// launch is and reaches the brain in `agent_start`; without it AgentDO sends the default, which is the control
+// plane's. A turn the backstop ended completes like any other: nothing redoes it.
 import { describe, expect, it } from "vitest";
-import { launchProblem, MAX_TURNS } from "../src/lib/spec";
+import { DEFAULT_MAX_TURNS, launchProblem, MAX_TURNS } from "../src/lib/spec";
 import { admin, adminJson, connectHost, nextCommands, uniqueCell, Ws } from "./helpers";
 
 const SESSION = "ses_3c9f5d2b-8e4a-4f0b-9d21-6b7c8d9e0f1a";
@@ -10,22 +10,27 @@ const LAUNCH = { builtin_tools: [], system_prompt: { mode: "append", text: "" } 
 const rand = () => crypto.randomUUID().replace(/-/g, "").slice(0, 8);
 
 describe("a launch's max_turns", () => {
-  it("is 1 to 100,000 when set; absent is no problem", () => {
+  it("is 100 to the default when set: a launch may only lower it; absent is no problem", () => {
+    expect(DEFAULT_MAX_TURNS).toBe(10_000);
     expect(launchProblem(undefined)).toBeNull();
-    expect(launchProblem({ max_turns: MAX_TURNS.min })).toBeNull();
-    expect(launchProblem({ max_turns: MAX_TURNS.max })).toBeNull();
-    expect(launchProblem({ max_turns: 0 })).toBe("launch.max_turns is 1 to 100000");
-    expect(launchProblem({ max_turns: 100_001 })).toBe("launch.max_turns is 1 to 100000");
+    expect(launchProblem({ max_turns: 100 })).toBeNull();
+    expect(launchProblem({ max_turns: DEFAULT_MAX_TURNS })).toBeNull();
+    expect(MAX_TURNS.max).toBe(DEFAULT_MAX_TURNS);
+    expect(launchProblem({ max_turns: 99 })).toBe("launch.max_turns is 100 to 10000");
+    expect(launchProblem({ max_turns: 0 })).toBe("launch.max_turns is 100 to 10000");
+    expect(launchProblem({ max_turns: 10_001 })).toBe("launch.max_turns is 100 to 10000");
   });
 
-  it("is refused out of bounds in a template, and a template's reaches the brain; none means the runner's default", async () => {
+  it("is refused out of bounds in a template, and a template's reaches the brain; none sends the default", async () => {
     await adminJson("/v1/admin/secrets/claude_oauth_token", { method: "PUT", body: { value: "sk-ant-oat01-turns" } });
     const put = (name: string, launch: object) =>
       admin(`/v1/admin/templates/${name}`, { method: "PUT", body: { capabilities: ["nest"], launch, hands: "forbidden", credential: "claude_oauth_token" } });
     const bad = await put(`turns-bad-${rand()}`, { ...LAUNCH, max_turns: 0 });
     expect(bad.status).toBe(400);
-    expect(await bad.text()).toContain("launch.max_turns is 1 to 100000");
-    expect((await put(`turns-frac-${rand()}`, { ...LAUNCH, max_turns: 2.5 })).status).toBe(400);
+    expect(await bad.text()).toContain("launch.max_turns is 100 to 10000");
+    // Raising it is refused too, for any writer.
+    expect((await put(`turns-high-${rand()}`, { ...LAUNCH, max_turns: 10_001 })).status).toBe(400);
+    expect((await put(`turns-frac-${rand()}`, { ...LAUNCH, max_turns: 250.5 })).status).toBe(400);
 
     const cell = uniqueCell();
     const host = await connectHost(cell, "brain");
@@ -37,7 +42,7 @@ describe("a launch's max_turns", () => {
       return cmd.launch;
     };
     expect((await start({ ...LAUNCH, max_turns: 250 })).max_turns).toBe(250);
-    expect(await start(LAUNCH)).not.toHaveProperty("max_turns");
+    expect((await start(LAUNCH)).max_turns).toBe(DEFAULT_MAX_TURNS);
   });
 });
 

@@ -34,7 +34,7 @@ import { field, TRACE_PING, TRACE_PONG, TRACE_SOCKETS_MAX, type TraceBody, type 
 import { decodeCursor, encodeCursor, HISTORY_DEFAULT_LIMIT, type HistoryCursor, type HistoryPage, historyPage } from "../lib/trace-history";
 import { Deadlines, ReliableChannels, SerialQueue } from "../lib/reliable";
 import {
-  type AgentSpec, changedLaunch, COMPACTION, joinRules, type LaunchChange, launchProblem, liveCapabilities, type RoleRecord, type RuleSource, type SpawnerOverrides, specFromRole,
+  type AgentSpec, changedLaunch, COMPACTION, DEFAULT_MAX_TURNS, joinRules, type LaunchChange, launchProblem, liveCapabilities, type RoleRecord, type RuleSource, type SpawnerOverrides, specFromRole,
   withoutRemovedRepoFields,
 } from "../lib/spec";
 import {
@@ -1158,7 +1158,8 @@ export class AgentDO extends DurableObject<Env> {
       epoch,
       ...(resume ? { resume } : {}),
       ...(started.hands ? { hands: { sandbox: started.hands.sandbox } } : {}),
-      launch: started.launch,
+      // The turn limit's default is ours (lib/spec.ts `DEFAULT_MAX_TURNS`); a launch may only lower it.
+      launch: { ...started.launch, max_turns: started.launch.max_turns ?? DEFAULT_MAX_TURNS },
       oauth_token: oauthRef,
       session_ws_url: `${this.env.PUBLIC_BASE_URL.replace(/^http/, "ws")}/v1/agents/${started.agent}/session`,
     };

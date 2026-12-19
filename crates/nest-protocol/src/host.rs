@@ -996,7 +996,9 @@ pub mod claude {
     /// turn, so this bounds a turn, not the process. High enough never to bind on real work: at 3 s a call
     /// (about as fast as a model call with a tool round trip gets) it is over 8 hours of unbroken work in
     /// one turn, at a more usual 10 s more than a day; it ends only a loop that would otherwise never
-    /// end. A launch's `max_turns` overrides it (docs/agents/runner/).
+    /// end. A launch's `max_turns` overrides it (docs/agents/runner/). The control plane owns the default
+    /// and sends it (`DEFAULT_MAX_TURNS` in control-plane/src/lib/spec.ts, the same number); this one is
+    /// only for a Worker of the previous release, which sends none.
     pub const DEFAULT_MAX_TURNS: u32 = 10_000;
 
     /// The turn limit a launch runs with: its `max_turns`, else [`DEFAULT_MAX_TURNS`] (0 reads as unset).

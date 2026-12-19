@@ -219,11 +219,11 @@ impl Brain {
                 vec![]
             }
             Input::ModelCall(id) => {
-                if let Some(t) = &mut self.turn {
-                    if id.is_none() || id != t.last_call {
-                        t.model_calls = t.model_calls.saturating_add(1);
-                        t.last_call = id;
-                    }
+                if let Some(t) = &mut self.turn
+                    && (id.is_none() || id != t.last_call)
+                {
+                    t.model_calls = t.model_calls.saturating_add(1);
+                    t.last_call = id;
                 }
                 vec![]
             }
