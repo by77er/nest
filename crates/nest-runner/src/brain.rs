@@ -186,12 +186,15 @@ impl Brain {
 
     /// Whether the inbox mirror may hand messages to the model now: a turn runs and is not being
     /// interrupted or ended, in a process with slash commands off (nothing but `/compact` ever reaches
-    /// one with them on; a message waits for the next turn), and has a model call left under the turn
-    /// limit (a message handed out after its last one would be confirmed and never answered).
+    /// one with them on; a message waits for the next turn), and is short of its last model call under
+    /// the turn limit (a message handed out at the last one would be confirmed and never answered).
+    /// It closes one call early: a hook reaches the mirror by another route than the call's stdout
+    /// line, so the hook after call N can come before the actor has counted N, and the count can lag
+    /// by one (a lag of a whole model call more isn't covered).
     pub fn takes_inbox(&self) -> bool {
         !self.commands
             && matches!(self.ending, Ending::Running)
-            && self.turn.as_ref().is_some_and(|t| t.interrupt.is_none() && t.model_calls < self.turn_limit)
+            && self.turn.as_ref().is_some_and(|t| t.interrupt.is_none() && t.model_calls.saturating_add(1) < self.turn_limit)
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
@@ -553,8 +556,12 @@ mod tests {
     }
 
     fn limit_result(is_error: bool) -> Input {
+        subtype_result("error_max_turns", is_error)
+    }
+
+    fn subtype_result(subtype: &str, is_error: bool) -> Input {
         Input::Result(
-            serde_json::from_value(serde_json::json!({"type": "result", "subtype": "error_max_turns", "is_error": is_error,
+            serde_json::from_value(serde_json::json!({"type": "result", "subtype": subtype, "is_error": is_error,
                 "num_turns": 10001, "duration_ms": 1, "total_cost_usd": 0.5, "usage": {"input_tokens": 3, "output_tokens": 1},
                 "stop_reason": "tool_use", "session_id": "s"}))
             .unwrap(),
@@ -586,24 +593,26 @@ mod tests {
         }
     }
 
-    /// Once a turn has made its last allowed model call, no inbox message is handed out: the limit
-    /// would end the turn before the model answered it, and AgentDO queues it as the next turn. Each
-    /// response counts once (its content blocks repeat its id); a new turn starts the count again.
+    /// Once a turn is one model call short of its limit, no inbox message is handed out: at the last
+    /// call the limit would end the turn before the model answered it, and the hook after that call
+    /// can come before its line is counted. AgentDO queues the message as the next turn. Each response
+    /// counts once (its content blocks repeat its id); a new turn starts the count again.
     #[test]
-    fn no_inbox_after_the_last_allowed_model_call() {
+    fn no_inbox_from_the_call_before_the_last_allowed_one() {
         let now = Instant::now();
-        let mut b = Brain::new(Timers { idle_grace: GRACE, interrupt_grace: INT, exit_grace: EXIT }, now).with_turn_limit(2);
+        let mut b = Brain::new(Timers { idle_grace: GRACE, interrupt_grace: INT, exit_grace: EXIT }, now).with_turn_limit(3);
         b.step(run("t1"), now);
         b.step(Input::ModelCall(Some("msg_1".into())), now);
         b.step(Input::ModelCall(Some("msg_1".into())), now);
-        assert!(b.takes_inbox(), "one call of two");
+        assert!(b.takes_inbox(), "one call of three");
         b.step(Input::ModelCall(Some("msg_2".into())), now);
-        assert!(!b.takes_inbox(), "the last allowed call");
+        assert!(!b.takes_inbox(), "two of three: the hook after the third may beat its line");
         b.step(limit_result(true), now);
         b.step(run("t2"), now);
         assert!(b.takes_inbox(), "a new turn's own count");
         // Lines without an id count one each.
         b.step(Input::ModelCall(None), now);
+        assert!(b.takes_inbox());
         b.step(Input::ModelCall(None), now);
         assert!(!b.takes_inbox());
         // No limit set (a brain built without one): no cut-off.
@@ -626,6 +635,24 @@ mod tests {
             assert_eq!(shape(&b.step(limit_result(is_error), now)), ["turn_completed t1", "idle t1"]);
             assert_eq!(b.turn(), None);
         }
+    }
+
+    /// The rule is any subtype but `success`, not the turn limit's alone: Claude Code's loop ended
+    /// either way, so no continuation is coming. Only a `success` after a blocked `Stop` waits.
+    #[test]
+    fn any_subtype_but_success_ends_the_turn_with_a_continuation_owed() {
+        for subtype in ["error_during_execution", "error_max_budget_usd", "error_something_new"] {
+            let (mut b, now) = brain();
+            b.step(run("t1"), now);
+            b.step(Input::StopHook { blocked: true }, now);
+            assert_eq!(shape(&b.step(subtype_result(subtype, false), now)), ["turn_completed t1", "idle t1"], "{subtype}");
+            assert_eq!(b.turn(), None);
+        }
+        let (mut b, now) = brain();
+        b.step(run("t1"), now);
+        b.step(Input::StopHook { blocked: true }, now);
+        assert!(shape(&b.step(subtype_result("success", false), now)).is_empty(), "a success with a continuation owed waits for it");
+        assert!(b.turn().is_some());
     }
 
     #[test]

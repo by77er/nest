@@ -351,6 +351,11 @@ class RunTest(unittest.TestCase):
             mt = by["max_turns"]["evidence"]
             self.assertEqual([r["subtype"] for r in mt["turn1"]["results"]], ["error_max_turns"])
             self.assertEqual([r["subtype"] for r in mt["turn2"]["results"]], ["success"])
+            # The code word went out with the limited call's PostToolUse; the stub's model never reads it.
+            self.assertEqual(mt["turn1"]["post_tool_use"], [{"tool": "mcp__nest__echo", "answered": True}])
+            self.assertFalse(mt["turn1"]["code_word_in_model_output"])
+            self.assertEqual([r["subtype"] for r in mt["turn3"]["results"]], ["success"])
+            self.assertFalse(mt["turn3"]["code_word_in_model_output"])
             # Stop block: Stop twice, one result after the second.
             t1 = by["stop_block"]["evidence"]["turn1"]
             self.assertEqual([x["stop_hook_active"] for x in t1["stop_hooks"]], [False, True])

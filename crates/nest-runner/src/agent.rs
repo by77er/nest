@@ -1048,13 +1048,14 @@ mod tests {
         assert!(b.written().is_empty());
     }
 
-    /// The turn limit (`launch.max_turns`): once the turn's main-loop model calls reach it, a hook
-    /// hands out nothing (the limit would end the turn before the model answered), so the message
-    /// stays unconfirmed and AgentDO queues it as the next turn. A subagent's calls don't count, nor
-    /// does each content block of one response.
+    /// The turn limit (`launch.max_turns`): once the turn's main-loop model calls are one short of
+    /// it, a hook hands out nothing (at the last call the limit would end the turn before the model
+    /// answered, and that call's hook can beat its stdout line here), so the message stays
+    /// unconfirmed and AgentDO queues it as the next turn. A subagent's calls don't count, nor does
+    /// each content block of one response.
     #[tokio::test]
-    async fn no_inbox_after_the_turns_last_allowed_model_call() {
-        let mut b = bare_actor_launch(None, Some(2));
+    async fn no_inbox_from_the_turns_call_before_its_last_allowed_one() {
+        let mut b = bare_actor_launch(None, Some(3));
         let call = |id: &str, parent: Option<&str>| {
             AgentCmd::Line(
                 json!({"type": "assistant", "session_id": "s", "parent_tool_use_id": parent, "message": {"id": id, "role": "assistant",
@@ -1070,11 +1071,12 @@ mod tests {
         b.actor.handle(call("msg_s2", Some("toolu_task")));
         b.actor.agent.set_cache(cache(vec![msg("m1")], 1));
         b.events();
-        assert_ne!(b.hook(post.clone()).await, Default::default(), "one main-loop call of two: handed out");
+        assert_ne!(b.hook(post.clone()).await, Default::default(), "one main-loop call of three: handed out");
         assert!(b.events().contains(&(Some("t1".to_string()), "inbox_delivered")));
         b.actor.handle(call("msg_2", None));
         b.actor.agent.set_cache(cache(vec![msg("m1"), msg("m2")], 2));
-        assert_eq!(b.hook(post).await, Default::default(), "the last allowed call: m2 waits");
+        // The hook after call 3, the last, arriving before call 3's line: closed already.
+        assert_eq!(b.hook(post).await, Default::default(), "two of three: m2 waits");
         assert_eq!(b.hook(json!({"hook_event_name": "Stop", "stop_hook_active": false})).await.decision, None);
         assert!(!b.events().iter().any(|(_, k)| *k == "inbox_delivered"));
     }

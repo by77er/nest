@@ -1069,26 +1069,54 @@ def probe_list_changed(ctx, n, key, title):
 
 
 # ---------------------------------------------------------------------------------- 14. --max-turns
+def code_word_context(token):
+    """A PostToolUse context that asks for nothing now (a turn after it must still take one model call)."""
+    return {"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                                   "additionalContext": f"Message from the nest runner: the code word is {token}. Don't act on it unless asked."}}
+
+
+CODE_WORD_PROMPT = ("If any earlier message in this conversation gave you a code word, reply with just that code word; "
+                    "otherwise reply with the single word NONE.")
+
+
 def probe_max_turns(ctx, n, key, title):
     """nest's per-turn backstop (docs/agents/runner/): with --input-format stream-json the limit is per
     user message, and an error_max_turns result ends the turn without ending the process. A limit of 1
-    and a prompt that needs a tool call and then a reply (two model turns), then a one-word turn."""
+    and a prompt that needs a tool call and then a reply (two model turns), then a one-word turn.
+
+    Also recorded, for the runner's inbox cut-off (it hands out nothing at the last allowed call): the
+    echo call's PostToolUse returns a code word as additionalContext, and the probe records whether
+    that hook fired after the call the limit stopped at, whether the model produced the word in the
+    limited turn, and (a third turn asks for it) whether the context stayed in the conversation for a
+    later turn, i.e. whether a message handed out there is lost or only late."""
     ws = ctx.workspace("max_turns")
+    token = probe_token()
+    ws.set_decisions({"PostToolUse:mcp__nest__echo": [code_word_context(token), None]})
     s = ws.start(("session-id", str(uuid.uuid4())), "max-turns", max_turns=1)
     o1, t1 = run_turn(ctx, s, BASELINE_PROMPT)
     o2, t2 = run_turn(ctx, s, OK_PROMPT)
+    o3, t3 = run_turn(ctx, s, CODE_WORD_PROMPT)
     s.finish()
-    ev = {"limit": 1,
+    posts = [x for x in ws.hooks("PostToolUse", after=t1) if x["ts"] < t2]
+    ev = {"limit": 1, "code_word": token,
           "turn1": {"results": [result_view(o) for o in o1 if is_result(o)], "echo_calls": len(ws.tool_calls("echo", after=t1)),
-                    "stop_hooks": len([x for x in ws.hooks("Stop", after=t1) if x["ts"] < t2]), "final_text": last_text(o1)},
-          "turn2": {"results": [result_view(o) for o in o2 if is_result(o)], "final_text": last_text(o2)}}
+                    "stop_hooks": len([x for x in ws.hooks("Stop", after=t1) if x["ts"] < t2]), "final_text": last_text(o1),
+                    "post_tool_use": [{"tool": (x.get("input") or {}).get("tool_name"), "answered": bool(x.get("output"))} for x in posts],
+                    "code_word_in_model_output": bool(token_sightings(o1, token, [], ws.config)["model_output"])},
+          "turn2": {"results": [result_view(o) for o in o2 if is_result(o)], "final_text": last_text(o2)},
+          "turn3": {"results": [result_view(o) for o in o3 if is_result(o)], "final_text": last_text(o3),
+                    "code_word_in_model_output": bool(token_sightings(o3, token, [], ws.config)["model_output"])}}
     r1, r2 = ev["turn1"]["results"], ev["turn2"]["results"]
     if not r1:
         return h.result(n, key, title, INCONCLUSIVE, no_turn("The first turn gave no result", o1) + ".", ev)
+    given = any(p["answered"] for p in ev["turn1"]["post_tool_use"])
     summary = (f"Turn 1 (limit 1, a tool call then a reply): results {[r.get('subtype') for r in r1]} "
                f"(is_error {[r.get('is_error') for r in r1]}, stop_reason {[r.get('stop_reason') for r in r1]}), "
                f"{ev['turn1']['echo_calls']} echo call(s), {ev['turn1']['stop_hooks']} Stop hook(s); "
-               f"turn 2 in the same process: results {[r.get('subtype') for r in r2]}.")
+               f"turn 2 in the same process: results {[r.get('subtype') for r in r2]}. "
+               f"PostToolUse after the limited call: {'fired, context given' if given else 'no context given'}; "
+               f"the model produced the code word in turn 1: {ev['turn1']['code_word_in_model_output']}, "
+               f"in turn 3 (asked for it): {ev['turn3']['code_word_in_model_output']}.")
     limited = [r.get("subtype") for r in r1] == ["error_max_turns"]
     went_on = [r.get("subtype") for r in r2] == ["success"]
     return h.result(n, key, title, PASS if limited and went_on else FAIL, summary, ev)
