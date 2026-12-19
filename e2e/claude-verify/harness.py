@@ -72,17 +72,24 @@ def sha16(value):
 
 
 # ---------------------------------------------------------------------------------- nest's invocation
-def nest_args(builtin_tools, config_dir, session, model=None, mode="append", drop=(), extra=()):
+# `claude::DEFAULT_MAX_TURNS` (crates/nest-protocol/src/host.rs): the per-turn backstop's default.
+DEFAULT_MAX_TURNS = 10_000
+
+
+def nest_args(builtin_tools, config_dir, session, model=None, mode="append", drop=(), extra=(), max_turns=DEFAULT_MAX_TURNS):
     """`claude::args` (golden: `worker_args_golden` in crates/nest-protocol/src/host.rs).
     `session` is ("session-id", uuid) or ("resume", path-or-id). `drop` removes flags (probe deviations
-    are recorded by the caller)."""
+    are recorded by the caller); dropping `--disable-slash-commands` (a compact turn's process) drops
+    `--max-turns` with it, as `claude::args` does."""
     a = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
          "--restricted", "--tools", ",".join(builtin_tools),
          "--strict-mcp-config", "--mcp-config", f"{config_dir}/nest-mcp.json",
          "--permission-mode", "dontAsk", "--permission-prompts", "none",
          "--allowedTools", ",".join(["mcp__nest__*"] + list(builtin_tools)),
-         "--disable-slash-commands",
-         "--append-system-prompt-file" if mode == "append" else "--system-prompt-file", f"{config_dir}/nest-system-prompt.md"]
+         "--disable-slash-commands"]
+    if "--disable-slash-commands" not in drop:
+        a += ["--max-turns", str(max_turns)]
+    a += ["--append-system-prompt-file" if mode == "append" else "--system-prompt-file", f"{config_dir}/nest-system-prompt.md"]
     if model:
         a += ["--model", model]
     kind, value = session

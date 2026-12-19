@@ -496,7 +496,7 @@ mod tests {
             epoch: Some(Epoch(1)),
             resume: None,
             hands: None,
-            launch: LaunchConfig { model: None, effort: None, builtin_tools: vec![], system_prompt: SystemPrompt::Replace { text: "x".into() }, compaction: None },
+            launch: LaunchConfig { model: None, effort: None, builtin_tools: vec![], system_prompt: SystemPrompt::Replace { text: "x".into() }, compaction: None, max_turns: None },
             oauth_token: "tok".into(),
             session_ws_url: "ws://x".into(),
         }

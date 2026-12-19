@@ -209,12 +209,14 @@ class HarnessTest(unittest.TestCase):
             "--strict-mcp-config", "--mcp-config", "/var/lib/nest/agents/agt_w/nest-mcp.json",
             "--permission-mode", "dontAsk", "--permission-prompts", "none",
             "--allowedTools", "mcp__nest__*,Agent,TaskCreate,TaskGet,TaskUpdate,TaskList,TodoWrite,WebSearch,WebFetch",
-            "--disable-slash-commands", "--append-system-prompt-file", "/var/lib/nest/agents/agt_w/nest-system-prompt.md",
+            "--disable-slash-commands", "--max-turns", "10000",
+            "--append-system-prompt-file", "/var/lib/nest/agents/agt_w/nest-system-prompt.md",
             "--session-id", "0b6c7f6e-8f4c-4a7b-9a51-2f1d3c4b5a69"])
         cap = h.nest_args([], "/c", ("resume", "/c/p.jsonl"), model="haiku", mode="replace", drop=("--disable-slash-commands",))
         self.assertEqual(cap[cap.index("--tools") + 1], "")
         self.assertIn("--system-prompt-file", cap)
         self.assertNotIn("--disable-slash-commands", cap)
+        self.assertNotIn("--max-turns", cap)  # a compact turn's process: no turn limit, as claude::args
         self.assertEqual(cap[-4:], ["--model", "haiku", "--resume", "/c/p.jsonl"])
 
     def test_env_is_explicit(self):
@@ -345,6 +347,15 @@ class RunTest(unittest.TestCase):
             self.assertEqual({k: (v["followed"], v["receivers"]) for k, v in parts.items()},
                              {"mcp": (True, ["main"]), "builtin": (True, ["main"]), "subagent": (False, ["subagent"])})
             self.assertFalse(by["post_tool_context"]["evidence"]["control"]["seen_by_model"])
+            # Turn limit: the first turn ends at the limit, the process takes the next.
+            mt = by["max_turns"]["evidence"]
+            self.assertEqual([r["subtype"] for r in mt["turn1"]["results"]], ["error_max_turns"])
+            self.assertEqual([r["subtype"] for r in mt["turn2"]["results"]], ["success"])
+            # The code word went out with the limited call's PostToolUse; the stub's model never reads it.
+            self.assertEqual(mt["turn1"]["post_tool_use"], [{"tool": "mcp__nest__echo", "answered": True}])
+            self.assertFalse(mt["turn1"]["code_word_in_model_output"])
+            self.assertEqual([r["subtype"] for r in mt["turn3"]["results"]], ["success"])
+            self.assertFalse(mt["turn3"]["code_word_in_model_output"])
             # Stop block: Stop twice, one result after the second.
             t1 = by["stop_block"]["evidence"]["turn1"]
             self.assertEqual([x["stop_hook_active"] for x in t1["stop_hooks"]], [False, True])

@@ -8,6 +8,8 @@ the main loop and declined by a subagent; a blocked Stop continues, fires Stop a
 result), so every probe except init_order takes its pass path. STUB_IGNORE_CONTEXT=1 drops PostToolUse
 context, for the probe's failure path. On `notifications/tools/list_changed` it lists again (as the
 docs say Claude Code does); a prompt naming an MCP tool it doesn't have ends the turn with MISSING.
+Under `--max-turns 1` a turn with a tool call ends after the call with an `error_max_turns` result, and
+the process takes the next message (the documented stream-json behavior).
 """
 import json, os, queue, re, subprocess, sys, threading, time, uuid
 
@@ -77,6 +79,8 @@ os.makedirs(os.path.dirname(TRANSCRIPT), exist_ok=True)
 TOOLS = [t for t in (flag("--tools") or "").split(",") if t]
 TOOLS = ["Task" if t == "Agent" else t for t in TOOLS]
 SLASH = "--disable-slash-commands" not in ARGS
+# --max-turns: model calls allowed per user message (stream-json input restarts the count for each).
+MAX_TURNS = int(flag("--max-turns")) if flag("--max-turns") else None
 out_lock = threading.Lock()
 
 
@@ -293,6 +297,9 @@ def tool(name, args, tid=None):
     status, ctx = call(name, args, tid)
     if status != "ok":
         return False if status == "deferred" else None
+    if MAX_TURNS is not None and MAX_TURNS < 2:  # the tool call took the one model turn: no reply, no Stop
+        result(subtype="error_max_turns", is_error=True, stop_reason="tool_use", num_turns=1)
+        return True
     follow(ctx)
     end_turn("DONE")
     return True

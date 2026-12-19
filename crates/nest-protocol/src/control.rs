@@ -546,6 +546,12 @@ pub struct LaunchConfig {
     /// How Claude Code compacts this agent's context. Absent: its defaults (docs/agents/compaction/).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<Compaction>,
+    /// The per-turn backstop (`--max-turns`): the most model calls (Claude Code turns) one nest turn may
+    /// make before Claude Code ends it. The control plane sends its default when a launch sets none, and
+    /// allows 100 up to that default. Absent (a Worker of the previous release) or 0: the runner's own
+    /// default, `claude::DEFAULT_MAX_TURNS`, the same number (docs/agents/runner/).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
 }
 
 /// A launch's compaction settings (docs/agents/compaction/). Every field is optional; absent means

@@ -492,6 +492,7 @@ struct Actor {
 impl Actor {
     fn new(rt: Arc<Runtime>, agent: Arc<Agent>, launch: Launch, proc: Proc, auth_method: String) -> Self {
         let timers = Timers { idle_grace: rt.cfg.idle_grace, interrupt_grace: rt.cfg.interrupt_grace, exit_grace: rt.cfg.exit_grace };
+        let turn_limit = claude::max_turns(&launch.launch);
         Actor {
             rt,
             agent,
@@ -500,7 +501,7 @@ impl Actor {
             stdin: proc.stdin,
             auth_method,
             auth_reported: false,
-            brain: Brain::new(timers, Instant::now()),
+            brain: Brain::new(timers, Instant::now()).with_turn_limit(turn_limit),
             exit_status: (None, None),
             req_n: 0,
             materializing: None,
@@ -730,6 +731,9 @@ impl Actor {
                 }
             }
         }
+        if let StreamOut::Assistant { message, parent_tool_use_id: None, .. } = &out {
+            self.step(Input::ModelCall(message.get("id").and_then(|v| v.as_str()).map(String::from)));
+        }
         if let Some(n) = stream::context_tokens(&out) {
             self.step(Input::Context(n));
         }
@@ -835,6 +839,10 @@ mod tests {
     }
 
     fn bare_actor_with(hands: Option<nest_protocol::control::HandsBinding>) -> Bare {
+        bare_actor_launch(hands, None)
+    }
+
+    fn bare_actor_launch(hands: Option<nest_protocol::control::HandsBinding>, max_turns: Option<u32>) -> Bare {
         use nest_protocol::control::SystemPrompt;
         use nest_protocol::model::AgentId;
         let rt = Runtime::new(crate::Config::default());
@@ -843,7 +851,7 @@ mod tests {
         let agent = Agent::new(AgentId("agt_t".into()), nest_protocol::model::Epoch(1), std::env::temp_dir(), hands, vec![], 0, cmd_tx, out_tx);
         assert!(rt.register(agent.clone(), rt.fence_gen()).is_ok());
         let (stdin_tx, stdin) = mpsc::channel(STDIN_QUEUE);
-        let launch = LaunchConfig { model: None, effort: None, builtin_tools: vec![], system_prompt: SystemPrompt::Append { text: String::new() }, compaction: None };
+        let launch = LaunchConfig { model: None, effort: None, builtin_tools: vec![], system_prompt: SystemPrompt::Append { text: String::new() }, compaction: None, max_turns };
         let proc = Proc { pid: 0, stdin: StdinWriter { tx: Some(stdin_tx), task: None } };
         let mut actor = Actor::new(rt, agent, Launch { launch, config_dir: String::new(), env: vec![] }, proc, "oauth_token".into());
         actor.auth_reported = true;
@@ -1038,6 +1046,39 @@ mod tests {
         b.actor.handle(AgentCmd::Line(result_line()));
         assert_eq!(b.events(), [(t1.clone(), "idle"), (t1.clone(), "turn_completed"), (t1, "idle")]);
         assert!(b.written().is_empty());
+    }
+
+    /// The turn limit (`launch.max_turns`): once the turn's main-loop model calls are one short of
+    /// it, a hook hands out nothing (at the last call the limit would end the turn before the model
+    /// answered, and that call's hook can beat its stdout line here), so the message stays
+    /// unconfirmed and AgentDO queues it as the next turn. A subagent's calls don't count, nor does
+    /// each content block of one response.
+    #[tokio::test]
+    async fn no_inbox_from_the_turns_call_before_its_last_allowed_one() {
+        let mut b = bare_actor_launch(None, Some(3));
+        let call = |id: &str, parent: Option<&str>| {
+            AgentCmd::Line(
+                json!({"type": "assistant", "session_id": "s", "parent_tool_use_id": parent, "message": {"id": id, "role": "assistant",
+                    "content": [{"type": "tool_use", "id": format!("toolu_{id}"), "name": "mcp__nest__Bash", "input": {}}]}})
+                .to_string(),
+            )
+        };
+        let post = json!({"hook_event_name": "PostToolUse", "tool_name": "mcp__nest__Bash"});
+        b.actor.handle(run_turn("t1"));
+        b.actor.handle(call("msg_1", None));
+        b.actor.handle(call("msg_1", None));
+        b.actor.handle(call("msg_s1", Some("toolu_task")));
+        b.actor.handle(call("msg_s2", Some("toolu_task")));
+        b.actor.agent.set_cache(cache(vec![msg("m1")], 1));
+        b.events();
+        assert_ne!(b.hook(post.clone()).await, Default::default(), "one main-loop call of three: handed out");
+        assert!(b.events().contains(&(Some("t1".to_string()), "inbox_delivered")));
+        b.actor.handle(call("msg_2", None));
+        b.actor.agent.set_cache(cache(vec![msg("m1"), msg("m2")], 2));
+        // The hook after call 3, the last, arriving before call 3's line: closed already.
+        assert_eq!(b.hook(post).await, Default::default(), "two of three: m2 waits");
+        assert_eq!(b.hook(json!({"hook_event_name": "Stop", "stop_hook_active": false})).await.decision, None);
+        assert!(!b.events().iter().any(|(_, k)| *k == "inbox_delivered"));
     }
 
     /// The mid-turn path: a message that arrives during a turn reaches the model at the next tool

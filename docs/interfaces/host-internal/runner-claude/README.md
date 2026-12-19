@@ -1,6 +1,6 @@
 # runner ↔ Claude Code
 
-> **Implemented contract.** `--tools` is the template's `launch.builtin_tools` as given; the seeded `worker` template leaves out `Agent` and `TodoWrite`, as the design does ([CatalogDO](../../../control-plane/durable-objects/catalog/)). The design adds `--system-prompt-snapshot off`, the budget flags and `DISABLE_UPDATES=1`, and checks a [pinned version](#version); see [pending contract changes](../../README.md#pending-contract-changes).
+> **Implemented contract.** `--tools` is the template's `launch.builtin_tools` as given; the seeded `worker` template leaves out `Agent` and `TodoWrite`, as the design does ([CatalogDO](../../../control-plane/durable-objects/catalog/)). The design adds `--system-prompt-snapshot off` and `DISABLE_UPDATES=1`, and checks a [pinned version](#version); see [pending contract changes](../../README.md#pending-contract-changes).
 
 Unmodified Claude Code, documented flags only. Reference artifacts in `protocol/claude-code/`; builders in `nest_protocol::host::claude` (golden-tested).
 
@@ -12,7 +12,7 @@ cd /var/lib/nest/empty && exec claude -p --input-format stream-json --output-for
   --strict-mcp-config --mcp-config <config_dir>/nest-mcp.json \
   --permission-mode dontAsk --permission-prompts none \
   --allowedTools "mcp__nest__*,<builtin_tools…>" \
-  --disable-slash-commands \
+  --disable-slash-commands --max-turns <launch.max_turns, else 10000> \
   [--settings '{"autoCompactEnabled":<auto>,"autoCompactWindow":<window_tokens>}'] \
   --append-system-prompt-file <config_dir>/nest-system-prompt.md   # launch.system_prompt.mode=append (the worker template)
   # --system-prompt-file <config_dir>/nest-system-prompt.md        # mode=replace (the captain template)
@@ -20,7 +20,7 @@ cd /var/lib/nest/empty && exec claude -p --input-format stream-json --output-for
   (--session-id <uuid> | --resume <transcript path> [--fork-session])
 ```
 
-`--settings` is passed only when `launch.compaction` sets `auto` or `window_tokens`, with only those keys; `--disable-slash-commands` is left out only in a [compact turn's](../../../agents/compaction/#idle-compaction) process. Never `--bare` (ignores OAuth) or `--safe-mode` (drops MCP servers). The seeded worker's built-ins: `TaskCreate, TaskGet, TaskUpdate, TaskList, WebSearch, WebFetch`; the probes below also name `Agent` and `TodoWrite`. **Observed on 2.1.301** (`e2e/claude-verify`, with a real turn): `system/init.tools` lists `Task` (for `Agent`), the four task tools, `WebSearch` and `WebFetch`; `TodoWrite` is missing even when named, which is why the seeded worker leaves it out. A captain's `--tools ""` gives no built-ins. The runner logs `system/init.tools`.
+`--settings` is passed only when `launch.compaction` sets `auto` or `window_tokens`, with only those keys; `--disable-slash-commands` and `--max-turns` are left out only in a [compact turn's](../../../agents/compaction/#idle-compaction) process. `--max-turns` is the [turn limit](../../../agents/runner/), a backstop: `launch.max_turns`, which the control plane always sends (absent, from a Worker of the previous release, or 0: `claude::DEFAULT_MAX_TURNS`, the same 10,000); `--max-budget-usd` isn't passed (why: [runner](../../../agents/runner/)). Never `--bare` (ignores OAuth) or `--safe-mode` (drops MCP servers). The seeded worker's built-ins: `TaskCreate, TaskGet, TaskUpdate, TaskList, WebSearch, WebFetch`; the probes below also name `Agent` and `TodoWrite`. **Observed on 2.1.301** (`e2e/claude-verify`, with a real turn): `system/init.tools` lists `Task` (for `Agent`), the four task tools, `WebSearch` and `WebFetch`; `TodoWrite` is missing even when named, which is why the seeded worker leaves it out. A captain's `--tools ""` gives no built-ins. The runner logs `system/init.tools`.
 
 **Built-ins are an allowlist** (`nest_runner::agent::HOST_SAFE_BUILTINS`): `Agent`, `Task`, `TaskCreate`, `TaskGet`, `TaskUpdate`, `TaskList`, `TodoWrite`, `WebSearch`, `WebFetch`, `ListMcpResourcesTool`, `ReadMcpResourceTool`. A `launch.builtin_tools` naming anything else fails the start, and if `system/init.tools` reports anything else besides `mcp__*` tools the brain is killed (`--restricted` re-enables tools named individually in `--tools`), so a built-in Claude Code adds later is refused until reviewed.
 
@@ -75,7 +75,7 @@ Otherwise the runner kills the agent and reports `auth_check{ok:false}`. This al
 | `assistant` / `user` | `AgentEvent` tool calls, results, text; a main-loop `assistant`'s `message.usage` is the context so far (input, cache and output tokens: `turn_completed.context_tokens`) |
 | `system/api_retry` | `error: "rate_limit"` → `AgentEventBody::RateLimited` |
 | `rate_limit_event` | quota signals (`status`, `rateLimitType`, `utilization`, `resetsAt`) |
-| `result` | turn end: `subtype`, `is_error`, `stop_reason`, `usage`, `total_cost_usd` |
+| `result` | turn end: `subtype`, `is_error`, `stop_reason`, `usage`, `total_cost_usd`. Any subtype but `success` ends the turn even after a blocked `Stop`; `error_max_turns` (the turn limit) is reported as the turn's `stop_reason` |
 | `system/compact_boundary` | a compaction: `compact_metadata.post_tokens` is the context after it (`turn_completed.context_tokens`) |
 | `control_response` | interrupt receipt (`still_queued`) |
 
@@ -95,6 +95,10 @@ Probes with haiku and nest's flags, 2026-12-15 ([compaction](../../../agents/com
 - **`/compact` in `-p` stream-json** (not documented for `-p`): with `--disable-slash-commands`, a user message starting with `/compact` gets `/compact isn't available in this environment.` and never reaches the model; with slash commands on, it compacts with no model turn (a `compact_boundary` system line with `compact_metadata.post_tokens`, then a `result` with `num_turns: 0`, zero `usage` and `stop_reason: null`, kept in `protocol/claude-code/stream-out.jsonl`). A leading space makes it a plain prompt. With them on, the model's context is unchanged (no skill listing).
 - **Resume:** `--resume` after a compaction loads the compacted context, and the next request reads the prompt cache, also when it was written by a process started with the other slash-command setting.
 
+### Turn limit (documented; not yet checked)
+
+[CLI reference](https://code.claude.com/docs/en/cli-reference) and [agent loop](https://code.claude.com/docs/en/agent-sdk/agent-loop#turns-and-budget): with `--input-format stream-json`, `--max-turns` counts each model call with tool calls plus the final reply, starts over for each user message, and ends the turn with a `result` of subtype `error_max_turns` (no `result` text; `stop_reason` is the last response's); a streaming-input session stays alive for the next message. `--max-budget-usd`'s total instead runs across the messages of a process, and once reached ends each later one with `error_max_budget_usd`. **Unverified on the binary:** `e2e/claude-verify` item 14 runs a limit of 1 against a turn that needs two model calls, then a second turn in the same process; it hasn't run with a token yet, and it records whether `is_error` is set and whether `Stop` fires (the runner ends the turn on any non-`success` subtype, either way), and whether a `PostToolUse` context given after the limited call reaches the model then, in a later turn, or never.
+
 ### Hooks (checked on 2.1.316)
 
 `e2e/claude-verify` items 11 and 12, haiku, 2026-10-31, one user message per turn on stdin; evidence in [`e2e/claude-verify/observed/2.1.316-hooks.json`](../../../../e2e/claude-verify/observed/2.1.316-hooks.json).
@@ -110,7 +114,7 @@ Every flag and variable used here is documented by Anthropic. Anything not confi
 
 | What | Source |
 |---|---|
-| `-p`, `--input-format`/`--output-format stream-json`, `--verbose`, `--restricted`, `--tools`, `--strict-mcp-config`, `--mcp-config`, `--permission-mode`, `--permission-prompts`, `--allowedTools`, `--disable-slash-commands`, `--system-prompt-file`, `--append-system-prompt-file`, `--model`, `--effort`, `--session-id`, `--resume`, `--fork-session`, `--bare`, `--safe-mode` | [CLI reference](https://code.claude.com/docs/en/cli-reference) |
+| `-p`, `--input-format`/`--output-format stream-json`, `--verbose`, `--restricted`, `--tools`, `--strict-mcp-config`, `--mcp-config`, `--permission-mode`, `--permission-prompts`, `--allowedTools`, `--disable-slash-commands`, `--max-turns`, `--system-prompt-file`, `--append-system-prompt-file`, `--model`, `--effort`, `--session-id`, `--resume`, `--fork-session`, `--bare`, `--safe-mode` | [CLI reference](https://code.claude.com/docs/en/cli-reference) |
 | Headless mode, interrupt (SIGINT / control request), `system/init` capabilities, `system/api_retry` | [Headless](https://code.claude.com/docs/en/headless) |
 | `CLAUDE_CODE_OAUTH_TOKEN`, `claude setup-token`, credential precedence, `forceLoginMethod`, `allowedProviders` | [Authentication](https://code.claude.com/docs/en/authentication) |
 | `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`, `CLAUDE_CODE_MCP_ALLOWLIST_ENV`, `CLAUDE_CODE_SHELL_PREFIX` | [Environment variables](https://code.claude.com/docs/en/env-vars) |

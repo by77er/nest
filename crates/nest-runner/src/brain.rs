@@ -5,8 +5,11 @@
 //! AgentDO is the only source of turns, and a turn is one user message on stdin (inbox messages
 //! reach the model through hooks, [`crate::mirror`]). So a `result` ends the running turn, except
 //! while the turn's last `Stop` hook blocked (a continuation is owed; Claude Code 2.1.316 emits no
-//! `result` before it) and the turn isn't being interrupted; an error `result` always ends it. A
-//! `result` with no turn running is ignored.
+//! `result` before it) and the turn isn't being interrupted; an error `result` (`is_error`, or any
+//! subtype but `success`: each of those ends Claude Code's loop) always ends it. A `result` with no
+//! turn running is ignored. One the per-turn backstop ended (`error_max_turns`: the launch's turn
+//! limit, docs/agents/runner/) ends the turn like any other, reported with that as its `stop_reason`;
+//! the process stays up for the next turn.
 //!
 //! A `compact` turn (docs/agents/compaction/) runs in a process of its own, the only kind started
 //! with slash commands on: its one message is `/compact`, and the process is closed as soon as the
@@ -24,6 +27,9 @@ use tokio::time::Instant;
 
 use crate::stream;
 
+/// The `result` subtype of a turn the launch's turn limit (`--max-turns`) ended.
+pub const MAX_TURNS_SUBTYPE: &str = "error_max_turns";
+
 #[derive(Clone, Debug)]
 pub enum Input {
     RunTurn { turn: TurnId, input: TurnInput },
@@ -35,6 +41,9 @@ pub enum Input {
     /// Tokens now in the context: the last main-loop request's input and output, or what a
     /// compaction left.
     Context(u64),
+    /// A main-loop model call (an `assistant` line of the main loop; `Some` id: its message id, which
+    /// each content block of one response repeats). Counted against the turn limit.
+    ModelCall(Option<String>),
     /// `system/init` said whether the stream-json interrupt is supported.
     InterruptSupported(bool),
     Stop(StopMode),
@@ -108,6 +117,9 @@ struct Turn {
     stop_blocked: bool,
     interrupt: Option<InterruptStage>,
     context_tokens: Option<u64>,
+    /// Main-loop model calls so far, and the last one's message id.
+    model_calls: u32,
+    last_call: Option<String>,
 }
 
 #[derive(Debug)]
@@ -134,6 +146,9 @@ pub struct Brain {
     commands: bool,
     /// The compact turn running is interrupted at this time ([`COMPACT_LIMIT`]).
     compact_by: Option<Instant>,
+    /// The turn limit this process runs with (`--max-turns`): once a turn's model calls reach it, the
+    /// model gets no more inbox messages (it would never answer them; AgentDO queues them as the next turn).
+    turn_limit: u32,
 }
 
 /// Whether `input` runs in a process with slash commands on.
@@ -145,7 +160,23 @@ impl Brain {
     /// A brain just spawned: the idle clock runs from the start, so a brain that never gets a
     /// turn still exits and its host can retire.
     pub fn new(timers: Timers, now: Instant) -> Self {
-        Brain { timers, turn: None, idle_at: after(now, timers.idle_grace), exit_at: None, ending: Ending::Running, interrupt_supported: false, commands: false, compact_by: None }
+        Brain {
+            timers,
+            turn: None,
+            idle_at: after(now, timers.idle_grace),
+            exit_at: None,
+            ending: Ending::Running,
+            interrupt_supported: false,
+            commands: false,
+            compact_by: None,
+            turn_limit: u32::MAX,
+        }
+    }
+
+    /// The process's turn limit (`claude::max_turns` of its launch).
+    pub fn with_turn_limit(mut self, limit: u32) -> Self {
+        self.turn_limit = limit;
+        self
     }
 
     /// The turn running now.
@@ -155,9 +186,15 @@ impl Brain {
 
     /// Whether the inbox mirror may hand messages to the model now: a turn runs and is not being
     /// interrupted or ended, in a process with slash commands off (nothing but `/compact` ever reaches
-    /// one with them on; a message waits for the next turn).
+    /// one with them on; a message waits for the next turn), and is short of its last model call under
+    /// the turn limit (a message handed out at the last one would be confirmed and never answered).
+    /// It closes one call early: a hook reaches the mirror by another route than the call's stdout
+    /// line, so the hook after call N can come before the actor has counted N, and the count can lag
+    /// by one (a lag of a whole model call more isn't covered).
     pub fn takes_inbox(&self) -> bool {
-        !self.commands && matches!(self.ending, Ending::Running) && self.turn.as_ref().is_some_and(|t| t.interrupt.is_none())
+        !self.commands
+            && matches!(self.ending, Ending::Running)
+            && self.turn.as_ref().is_some_and(|t| t.interrupt.is_none() && t.model_calls.saturating_add(1) < self.turn_limit)
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
@@ -181,6 +218,15 @@ impl Brain {
             Input::Context(n) => {
                 if let Some(t) = &mut self.turn {
                     t.context_tokens = Some(n);
+                }
+                vec![]
+            }
+            Input::ModelCall(id) => {
+                if let Some(t) = &mut self.turn
+                    && (id.is_none() || id != t.last_call)
+                {
+                    t.model_calls = t.model_calls.saturating_add(1);
+                    t.last_call = id;
                 }
                 vec![]
             }
@@ -232,7 +278,7 @@ impl Brain {
             self.exit_by(now);
             return vec![Effect::CloseStdin];
         }
-        self.turn = Some(Turn { id: turn.clone(), stop_blocked: false, interrupt: None, context_tokens: None });
+        self.turn = Some(Turn { id: turn.clone(), stop_blocked: false, interrupt: None, context_tokens: None, model_calls: 0, last_call: None });
         self.idle_at = None;
         let text = if self.commands { "/compact".to_string() } else { input.text };
         if self.commands {
@@ -267,7 +313,9 @@ impl Brain {
 
     fn result(&mut self, r: &ResultMessage, now: Instant) -> Vec<Effect> {
         let Some(t) = &self.turn else { return vec![] };
-        if t.stop_blocked && !r.is_error && t.interrupt.is_none() {
+        // Any subtype but `success` ended Claude Code's loop, whatever `is_error` says: no continuation follows.
+        let ended_loop = r.is_error || r.subtype != "success";
+        if t.stop_blocked && !ended_loop && t.interrupt.is_none() {
             return vec![];
         }
         let (turn, context_tokens) = self.turn.take().map(|t| (Some(t.id), t.context_tokens)).unwrap_or_default();
@@ -279,7 +327,13 @@ impl Brain {
             self.exit_by(now);
         }
         let usage = stream::usage_from(&r.usage, Some(r.total_cost_usd));
-        let stop_reason = r.stop_reason.clone().unwrap_or_else(|| r.subtype.clone());
+        // The turn limit's `result` carries the last response's `stop_reason` (`tool_use`): reported as
+        // what ended the turn, so the trace shows the backstop fired.
+        let stop_reason = if r.subtype == MAX_TURNS_SUBTYPE {
+            r.subtype.clone()
+        } else {
+            r.stop_reason.clone().unwrap_or_else(|| r.subtype.clone())
+        };
         let mut fx = vec![
             Effect::Emit { body: AgentEventBody::TurnCompleted { stop_reason, usage: Some(usage), context_tokens }, turn: turn.clone() },
             Effect::Emit { body: AgentEventBody::StateChanged { state: AgentState::Idle, detail: None }, turn },
@@ -384,7 +438,7 @@ impl Brain {
             return fx;
         }
         let commands = stash.first().is_some_and(|(_, i)| needs_commands(i));
-        *self = Brain { interrupt_supported: self.interrupt_supported, commands, ..Brain::new(self.timers, now) };
+        *self = Brain { interrupt_supported: self.interrupt_supported, commands, turn_limit: self.turn_limit, ..Brain::new(self.timers, now) };
         stash.into_iter().flat_map(|(turn, input)| self.run_turn(turn, input, now)).collect()
     }
 
@@ -499,6 +553,106 @@ mod tests {
         b.step(run("t1"), now);
         b.step(Input::StopHook { blocked: true }, now);
         assert_eq!(shape(&b.step(result(true), now)), ["turn_completed t1", "idle t1"]);
+    }
+
+    fn limit_result(is_error: bool) -> Input {
+        subtype_result("error_max_turns", is_error)
+    }
+
+    fn subtype_result(subtype: &str, is_error: bool) -> Input {
+        Input::Result(
+            serde_json::from_value(serde_json::json!({"type": "result", "subtype": subtype, "is_error": is_error,
+                "num_turns": 10001, "duration_ms": 1, "total_cost_usd": 0.5, "usage": {"input_tokens": 3, "output_tokens": 1},
+                "stop_reason": "tool_use", "session_id": "s"}))
+            .unwrap(),
+        )
+    }
+
+    fn stop_reason(fx: &[Effect]) -> Option<&str> {
+        fx.iter().find_map(|e| match e {
+            Effect::Emit { body: AgentEventBody::TurnCompleted { stop_reason, .. }, .. } => Some(stop_reason.as_str()),
+            _ => None,
+        })
+    }
+
+    /// The per-turn backstop: Claude Code ends a runaway turn with an `error_max_turns` result and
+    /// keeps the process up. The turn completes (never retried), says why, and the next turn runs in
+    /// the same process.
+    #[test]
+    fn the_turn_limit_ends_the_turn_cleanly_and_says_so() {
+        for is_error in [true, false] {
+            let (mut b, now) = brain();
+            b.step(run("t1"), now);
+            let fx = b.step(limit_result(is_error), now);
+            assert_eq!(shape(&fx), ["turn_completed t1", "idle t1"]);
+            assert_eq!(stop_reason(&fx), Some("error_max_turns"));
+            assert!(!fx.iter().any(|e| matches!(e, Effect::CloseStdin | Effect::Exit(_) | Effect::KillGroup)), "{fx:?}");
+            assert_eq!(shape(&b.step(run("t2"), now)), ["turn_started t2", "working t2", "write t2"]);
+            // Other results keep their own stop reason.
+            assert_eq!(stop_reason(&b.step(result(false), now)), Some("end_turn"));
+        }
+    }
+
+    /// Once a turn is one model call short of its limit, no inbox message is handed out: at the last
+    /// call the limit would end the turn before the model answered it, and the hook after that call
+    /// can come before its line is counted. AgentDO queues the message as the next turn. Each response
+    /// counts once (its content blocks repeat its id); a new turn starts the count again.
+    #[test]
+    fn no_inbox_from_the_call_before_the_last_allowed_one() {
+        let now = Instant::now();
+        let mut b = Brain::new(Timers { idle_grace: GRACE, interrupt_grace: INT, exit_grace: EXIT }, now).with_turn_limit(3);
+        b.step(run("t1"), now);
+        b.step(Input::ModelCall(Some("msg_1".into())), now);
+        b.step(Input::ModelCall(Some("msg_1".into())), now);
+        assert!(b.takes_inbox(), "one call of three");
+        b.step(Input::ModelCall(Some("msg_2".into())), now);
+        assert!(!b.takes_inbox(), "two of three: the hook after the third may beat its line");
+        b.step(limit_result(true), now);
+        b.step(run("t2"), now);
+        assert!(b.takes_inbox(), "a new turn's own count");
+        // Lines without an id count one each.
+        b.step(Input::ModelCall(None), now);
+        assert!(b.takes_inbox());
+        b.step(Input::ModelCall(None), now);
+        assert!(!b.takes_inbox());
+        // No limit set (a brain built without one): no cut-off.
+        let (mut u, now) = brain();
+        u.step(run("t1"), now);
+        for _ in 0..1000 {
+            u.step(Input::ModelCall(None), now);
+        }
+        assert!(u.takes_inbox());
+    }
+
+    /// The limit can be hit in a continuation a blocked `Stop` owed: that result still ends the
+    /// turn, whatever its `is_error`, or the turn would never end.
+    #[test]
+    fn the_turn_limit_ends_the_turn_even_with_a_continuation_owed() {
+        for is_error in [true, false] {
+            let (mut b, now) = brain();
+            b.step(run("t1"), now);
+            b.step(Input::StopHook { blocked: true }, now);
+            assert_eq!(shape(&b.step(limit_result(is_error), now)), ["turn_completed t1", "idle t1"]);
+            assert_eq!(b.turn(), None);
+        }
+    }
+
+    /// The rule is any subtype but `success`, not the turn limit's alone: Claude Code's loop ended
+    /// either way, so no continuation is coming. Only a `success` after a blocked `Stop` waits.
+    #[test]
+    fn any_subtype_but_success_ends_the_turn_with_a_continuation_owed() {
+        for subtype in ["error_during_execution", "error_max_budget_usd", "error_something_new"] {
+            let (mut b, now) = brain();
+            b.step(run("t1"), now);
+            b.step(Input::StopHook { blocked: true }, now);
+            assert_eq!(shape(&b.step(subtype_result(subtype, false), now)), ["turn_completed t1", "idle t1"], "{subtype}");
+            assert_eq!(b.turn(), None);
+        }
+        let (mut b, now) = brain();
+        b.step(run("t1"), now);
+        b.step(Input::StopHook { blocked: true }, now);
+        assert!(shape(&b.step(subtype_result("success", false), now)).is_empty(), "a success with a continuation owed waits for it");
+        assert!(b.turn().is_some());
     }
 
     #[test]
