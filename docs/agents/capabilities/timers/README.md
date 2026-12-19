@@ -20,7 +20,7 @@
 
 ## When one fires
 
-- **The input:** an inbox message from `timer`, `timer "<name>" fired at 2026-12-19 07:00 UTC: <note>`, through the inbox path (`postInbox`). It names the time it fired (decided 2026-12-19): when its input was posted, in UTC to the minute, not when it was due (they differ after an outage), so an agent woken by it knows what time it is.
+- **The input:** an inbox message from `timer`, `timer "<name>" fired at <time> UTC: <note>`, through the inbox path (`postInbox`). It names the time it fired (decided 2026-12-19), e.g. `2026-12-19 07:00 UTC`: when its input was posted, in UTC to the minute, not when it was due (they differ after an outage), so an agent woken by it knows when it fired, which is about now. A turn that runs later than that (queued while no brain could run it, parked for quota) can trail it.
   - **During a turn:** pushed into that turn, as an inbox message is.
   - **Between turns:** a turn of its own (`input_kind: inbox`, text `Message from timer: timer "<name>" fired at <time> UTC: <note>`), which wakes the agent: an idle brain runs it, and a detached or stopped agent's brain is started for it, exactly as for an inbox message (a repeating timer's firing excepted while an operator's stop holds: below).
   - **An ended agent's** timers are dropped at its end (rows and deadlines); one found later is dropped too.

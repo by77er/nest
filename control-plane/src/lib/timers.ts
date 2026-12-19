@@ -62,7 +62,8 @@ export function nextFiring(at: number, every: number, now: number): number {
 
 /**
  * The input a fired timer gives its agent (inside the inbox message's `Message from timer: …`), with the time
- * it fired (`now`, in UTC to the minute), so an agent woken by it knows what time it is.
+ * it fired (`now`, when the input is posted, in UTC to the minute), so an agent woken by it knows about what
+ * time it is (a turn that waits to run, for a brain or for quota, can trail it).
  */
 export const timerFiredText = (name: string, note: string, now: number, every_ms?: number) =>
   every_ms === undefined
