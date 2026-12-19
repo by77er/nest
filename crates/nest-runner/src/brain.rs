@@ -41,6 +41,9 @@ pub enum Input {
     /// Tokens now in the context: the last main-loop request's input and output, or what a
     /// compaction left.
     Context(u64),
+    /// A main-loop model call (an `assistant` line of the main loop; `Some` id: its message id, which
+    /// each content block of one response repeats). Counted against the turn limit.
+    ModelCall(Option<String>),
     /// `system/init` said whether the stream-json interrupt is supported.
     InterruptSupported(bool),
     Stop(StopMode),
@@ -114,6 +117,9 @@ struct Turn {
     stop_blocked: bool,
     interrupt: Option<InterruptStage>,
     context_tokens: Option<u64>,
+    /// Main-loop model calls so far, and the last one's message id.
+    model_calls: u32,
+    last_call: Option<String>,
 }
 
 #[derive(Debug)]
@@ -140,6 +146,9 @@ pub struct Brain {
     commands: bool,
     /// The compact turn running is interrupted at this time ([`COMPACT_LIMIT`]).
     compact_by: Option<Instant>,
+    /// The turn limit this process runs with (`--max-turns`): once a turn's model calls reach it, the
+    /// model gets no more inbox messages (it would never answer them; AgentDO queues them as the next turn).
+    turn_limit: u32,
 }
 
 /// Whether `input` runs in a process with slash commands on.
@@ -151,7 +160,23 @@ impl Brain {
     /// A brain just spawned: the idle clock runs from the start, so a brain that never gets a
     /// turn still exits and its host can retire.
     pub fn new(timers: Timers, now: Instant) -> Self {
-        Brain { timers, turn: None, idle_at: after(now, timers.idle_grace), exit_at: None, ending: Ending::Running, interrupt_supported: false, commands: false, compact_by: None }
+        Brain {
+            timers,
+            turn: None,
+            idle_at: after(now, timers.idle_grace),
+            exit_at: None,
+            ending: Ending::Running,
+            interrupt_supported: false,
+            commands: false,
+            compact_by: None,
+            turn_limit: u32::MAX,
+        }
+    }
+
+    /// The process's turn limit (`claude::max_turns` of its launch).
+    pub fn with_turn_limit(mut self, limit: u32) -> Self {
+        self.turn_limit = limit;
+        self
     }
 
     /// The turn running now.
@@ -161,9 +186,12 @@ impl Brain {
 
     /// Whether the inbox mirror may hand messages to the model now: a turn runs and is not being
     /// interrupted or ended, in a process with slash commands off (nothing but `/compact` ever reaches
-    /// one with them on; a message waits for the next turn).
+    /// one with them on; a message waits for the next turn), and has a model call left under the turn
+    /// limit (a message handed out after its last one would be confirmed and never answered).
     pub fn takes_inbox(&self) -> bool {
-        !self.commands && matches!(self.ending, Ending::Running) && self.turn.as_ref().is_some_and(|t| t.interrupt.is_none())
+        !self.commands
+            && matches!(self.ending, Ending::Running)
+            && self.turn.as_ref().is_some_and(|t| t.interrupt.is_none() && t.model_calls < self.turn_limit)
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
@@ -187,6 +215,15 @@ impl Brain {
             Input::Context(n) => {
                 if let Some(t) = &mut self.turn {
                     t.context_tokens = Some(n);
+                }
+                vec![]
+            }
+            Input::ModelCall(id) => {
+                if let Some(t) = &mut self.turn {
+                    if id.is_none() || id != t.last_call {
+                        t.model_calls = t.model_calls.saturating_add(1);
+                        t.last_call = id;
+                    }
                 }
                 vec![]
             }
@@ -238,7 +275,7 @@ impl Brain {
             self.exit_by(now);
             return vec![Effect::CloseStdin];
         }
-        self.turn = Some(Turn { id: turn.clone(), stop_blocked: false, interrupt: None, context_tokens: None });
+        self.turn = Some(Turn { id: turn.clone(), stop_blocked: false, interrupt: None, context_tokens: None, model_calls: 0, last_call: None });
         self.idle_at = None;
         let text = if self.commands { "/compact".to_string() } else { input.text };
         if self.commands {
@@ -398,7 +435,7 @@ impl Brain {
             return fx;
         }
         let commands = stash.first().is_some_and(|(_, i)| needs_commands(i));
-        *self = Brain { interrupt_supported: self.interrupt_supported, commands, ..Brain::new(self.timers, now) };
+        *self = Brain { interrupt_supported: self.interrupt_supported, commands, turn_limit: self.turn_limit, ..Brain::new(self.timers, now) };
         stash.into_iter().flat_map(|(turn, input)| self.run_turn(turn, input, now)).collect()
     }
 
@@ -547,6 +584,35 @@ mod tests {
             // Other results keep their own stop reason.
             assert_eq!(stop_reason(&b.step(result(false), now)), Some("end_turn"));
         }
+    }
+
+    /// Once a turn has made its last allowed model call, no inbox message is handed out: the limit
+    /// would end the turn before the model answered it, and AgentDO queues it as the next turn. Each
+    /// response counts once (its content blocks repeat its id); a new turn starts the count again.
+    #[test]
+    fn no_inbox_after_the_last_allowed_model_call() {
+        let now = Instant::now();
+        let mut b = Brain::new(Timers { idle_grace: GRACE, interrupt_grace: INT, exit_grace: EXIT }, now).with_turn_limit(2);
+        b.step(run("t1"), now);
+        b.step(Input::ModelCall(Some("msg_1".into())), now);
+        b.step(Input::ModelCall(Some("msg_1".into())), now);
+        assert!(b.takes_inbox(), "one call of two");
+        b.step(Input::ModelCall(Some("msg_2".into())), now);
+        assert!(!b.takes_inbox(), "the last allowed call");
+        b.step(limit_result(true), now);
+        b.step(run("t2"), now);
+        assert!(b.takes_inbox(), "a new turn's own count");
+        // Lines without an id count one each.
+        b.step(Input::ModelCall(None), now);
+        b.step(Input::ModelCall(None), now);
+        assert!(!b.takes_inbox());
+        // No limit set (a brain built without one): no cut-off.
+        let (mut u, now) = brain();
+        u.step(run("t1"), now);
+        for _ in 0..1000 {
+            u.step(Input::ModelCall(None), now);
+        }
+        assert!(u.takes_inbox());
     }
 
     /// The limit can be hit in a continuation a blocked `Stop` owed: that result still ends the
