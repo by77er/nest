@@ -3,7 +3,8 @@ Code binary" list (plus the `forceLoginMethod` item above it). Each returns `har
 
 Items 1-5, 7 and the short-cwd half of 8 share one baseline session (one short turn with one
 `mcp__nest__echo` call), so the whole run stays at about a dozen small model requests; items 11 and 12
-add three short sessions of their own, and item 13 two (a stdio server whose tool list grows)."""
+add three short sessions of their own, item 13 two (a stdio server whose tool list grows), and item 14
+one (two turns under `--max-turns 1`)."""
 import glob, json, os, shutil, subprocess, sys, time, traceback, uuid
 
 import harness as h
@@ -33,6 +34,7 @@ ITEMS = [
     (11, "post_tool_context", "PostToolUse additionalContext reaches the model mid-turn (MCP, built-in, subagent)"),
     (12, "stop_block", "Stop hook `block`: result lines, Stop again after the continuation, the reason reaches the model"),
     (13, "list_changed", "A stdio server's tools/list_changed: Claude Code lists again and the model can call the new tool in the same session"),
+    (14, "max_turns", "--max-turns under stream-json input bounds one turn: error_max_turns ends it, the process takes the next"),
 ]
 
 
@@ -129,9 +131,9 @@ class Workspace:
         with open(os.path.join(self.ctx.managed_dir, "managed-settings.json"), "w") as f:
             json.dump(h.managed_settings(cmd, bwrap=self.ctx.bwrap), f, indent=2)
 
-    def start(self, session, name, tools=h.WORKER_BUILTIN_TOOLS, mode="append", env_extra=None, drop=(), extra=()):
+    def start(self, session, name, tools=h.WORKER_BUILTIN_TOOLS, mode="append", env_extra=None, drop=(), extra=(), max_turns=h.DEFAULT_MAX_TURNS):
         self.install_settings()
-        argv = [self.ctx.claude_bin] + h.nest_args(tools, self.config, session, self.ctx.model, mode, drop, extra)
+        argv = [self.ctx.claude_bin] + h.nest_args(tools, self.config, session, self.ctx.model, mode, drop, extra, max_turns)
         s = h.Session(argv, self.env(env_extra), self.cwd, self.dir, name, self.ctx.redact)
         self.ctx.sessions.append(s)
         return s
@@ -1066,11 +1068,38 @@ def probe_list_changed(ctx, n, key, title):
     return h.result(n, key, title, FAIL, summary, ev)
 
 
+# ---------------------------------------------------------------------------------- 14. --max-turns
+def probe_max_turns(ctx, n, key, title):
+    """nest's per-turn backstop (docs/agents/runner/): with --input-format stream-json the limit is per
+    user message, and an error_max_turns result ends the turn without ending the process. A limit of 1
+    and a prompt that needs a tool call and then a reply (two model turns), then a one-word turn."""
+    ws = ctx.workspace("max_turns")
+    s = ws.start(("session-id", str(uuid.uuid4())), "max-turns", max_turns=1)
+    o1, t1 = run_turn(ctx, s, BASELINE_PROMPT)
+    o2, t2 = run_turn(ctx, s, OK_PROMPT)
+    s.finish()
+    ev = {"limit": 1,
+          "turn1": {"results": [result_view(o) for o in o1 if is_result(o)], "echo_calls": len(ws.tool_calls("echo", after=t1)),
+                    "stop_hooks": len([x for x in ws.hooks("Stop", after=t1) if x["ts"] < t2]), "final_text": last_text(o1)},
+          "turn2": {"results": [result_view(o) for o in o2 if is_result(o)], "final_text": last_text(o2)}}
+    r1, r2 = ev["turn1"]["results"], ev["turn2"]["results"]
+    if not r1:
+        return h.result(n, key, title, INCONCLUSIVE, no_turn("The first turn gave no result", o1) + ".", ev)
+    summary = (f"Turn 1 (limit 1, a tool call then a reply): results {[r.get('subtype') for r in r1]} "
+               f"(is_error {[r.get('is_error') for r in r1]}, stop_reason {[r.get('stop_reason') for r in r1]}), "
+               f"{ev['turn1']['echo_calls']} echo call(s), {ev['turn1']['stop_hooks']} Stop hook(s); "
+               f"turn 2 in the same process: results {[r.get('subtype') for r in r2]}.")
+    limited = [r.get("subtype") for r in r1] == ["error_max_turns"]
+    went_on = [r.get("subtype") for r in r2] == ["success"]
+    return h.result(n, key, title, PASS if limited and went_on else FAIL, summary, ev)
+
+
 PROBES = {
     "auth": probe_auth, "init_order": probe_init_order, "user_shape": probe_user_shape, "meta_tool_use_id": probe_meta_tool_use_id,
     "restricted_tools": probe_restricted_tools, "cancel": probe_cancel, "env_scrub": probe_env_scrub,
     "transcript_path": probe_transcript_path, "resume_defer": probe_resume_defer, "compaction": probe_compaction,
     "post_tool_context": probe_post_tool_context, "stop_block": probe_stop_block, "list_changed": probe_list_changed,
+    "max_turns": probe_max_turns,
 }
 
 

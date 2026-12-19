@@ -351,6 +351,7 @@ impl Harness {
                 builtin_tools: claude::WORKER_BUILTIN_TOOLS.iter().map(|s| s.to_string()).collect(),
                 system_prompt: SystemPrompt::Append { text: "You are a nest worker.".into() },
                 compaction,
+                max_turns: None,
             },
             oauth_token: oauth.into(),
             session_ws_url: self.agentdo.url.clone(),
@@ -501,6 +502,8 @@ async fn turn_with_hands_platform_tool_inbox_and_idle_exit() {
         assert!(argv.contains(&f), "missing {f} in {argv:?}");
     }
     assert!(!argv.contains(&"--bare") && !argv.contains(&"--safe-mode"));
+    // The turn limit: the launch sets none, so the runner's default.
+    assert!(argv.windows(2).any(|w| w == ["--max-turns", "10000"]), "no default turn limit in {argv:?}");
     let tools_i = argv.iter().position(|a| *a == "--tools").unwrap();
     assert_eq!(argv[tools_i + 1], claude::WORKER_BUILTIN_TOOLS.join(","));
     let env = run["env"].as_object().unwrap();

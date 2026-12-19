@@ -920,7 +920,7 @@ async fn host_lifecycle_commit_and_self_fence() {
         epoch: Some(Epoch(1)),
         resume: None,
         hands: Some(HandsBinding { sandbox: sbx.clone(), epoch: None }),
-        launch: LaunchConfig { model: None, effort: None, builtin_tools: vec![], system_prompt: SystemPrompt::Append { text: "w".into() }, compaction: None },
+        launch: LaunchConfig { model: None, effort: None, builtin_tools: vec![], system_prompt: SystemPrompt::Append { text: "w".into() }, compaction: None, max_turns: None },
         oauth_token: "oauth".into(),
         session_ws_url: "ws://x".into(),
     };
@@ -1890,7 +1890,7 @@ async fn a_lost_runner_reports_its_brains_exited_and_nothing_is_replayed() {
         epoch: Some(Epoch(1)),
         resume: None,
         hands: None,
-        launch: LaunchConfig { model: None, effort: None, builtin_tools: vec![], system_prompt: SystemPrompt::Append { text: "c".into() }, compaction: None },
+        launch: LaunchConfig { model: None, effort: None, builtin_tools: vec![], system_prompt: SystemPrompt::Append { text: "c".into() }, compaction: None, max_turns: None },
         oauth_token: "oauth".into(),
         session_ws_url: "ws://x".into(),
     };
@@ -3169,7 +3169,7 @@ fn bound_start(agent: &str, sandbox: &str) -> AgentStart {
         epoch: Some(Epoch(1)),
         resume: None,
         hands: Some(HandsBinding { sandbox: SandboxId(sandbox.into()), epoch: None }),
-        launch: LaunchConfig { model: None, effort: None, builtin_tools: vec![], system_prompt: SystemPrompt::Append { text: "w".into() }, compaction: None },
+        launch: LaunchConfig { model: None, effort: None, builtin_tools: vec![], system_prompt: SystemPrompt::Append { text: "w".into() }, compaction: None, max_turns: None },
         oauth_token: "oauth".into(),
         session_ws_url: "ws://x".into(),
     }

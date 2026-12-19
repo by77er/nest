@@ -624,13 +624,21 @@ export const LAUNCH_ARG = /^[A-Za-z0-9][A-Za-z0-9._:@/\[\]-]{0,99}$/;
  * A stored one is still read as it is (a listing, a capability write over it): it only can't spawn or
  * start until it's written again.
  */
-export function launchProblem(launch: { model?: string; effort?: string; compaction?: Compaction } | undefined): string | null {
+export function launchProblem(launch: { model?: string; effort?: string; compaction?: Compaction; max_turns?: number } | undefined): string | null {
   for (const k of ["model", "effort"] as const) {
     const v = launch?.[k];
     if (v !== undefined && !LAUNCH_ARG.test(v)) return `launch.${k} is letters, digits and . _ : @ / [ ] - (at most 100), starting with a letter or digit`;
   }
+  const turns = launch?.max_turns;
+  if (turns !== undefined && (turns < MAX_TURNS.min || turns > MAX_TURNS.max)) return `launch.max_turns is ${MAX_TURNS.min} to ${MAX_TURNS.max}`;
   return compactionProblem(launch?.compaction);
 }
+
+/**
+ * A launch's `max_turns`, the per-turn backstop (docs/agents/runner/): absent, the runner's default
+ * (`claude::DEFAULT_MAX_TURNS`, 10,000) applies. A launch may lower it, or raise it tenfold; it stays a backstop.
+ */
+export const MAX_TURNS = { min: 1, max: 100_000 } as const;
 
 /**
  * A launch's compaction bounds (docs/agents/compaction/). The window is Claude Code's own range for

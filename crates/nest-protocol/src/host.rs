@@ -990,6 +990,20 @@ pub mod claude {
         String::from_utf8(out).expect("ascii")
     }
 
+    /// The per-turn backstop's default (`--max-turns`): the most model calls one turn may make before
+    /// Claude Code ends it (`result` `error_max_turns`, which ends the turn like any `result`). With
+    /// `--input-format stream-json` the count starts over for each user message, and nest writes one per
+    /// turn, so this bounds a turn, not the process. High enough never to bind on real work: at 3 s a call
+    /// (about as fast as a model call with a tool round trip gets) it is over 8 hours of unbroken work in
+    /// one turn, at a more usual 10 s more than a day; it ends only a loop that would otherwise never
+    /// end. A launch's `max_turns` overrides it (docs/agents/runner/).
+    pub const DEFAULT_MAX_TURNS: u32 = 10_000;
+
+    /// The turn limit a launch runs with: its `max_turns`, else [`DEFAULT_MAX_TURNS`] (0 reads as unset).
+    pub fn max_turns(launch: &LaunchConfig) -> u32 {
+        launch.max_turns.filter(|n| *n > 0).unwrap_or(DEFAULT_MAX_TURNS)
+    }
+
     /// The `--settings` JSON for a launch's compaction (`autoCompactEnabled`, `autoCompactWindow`),
     /// or none when it sets neither (the launch's command line is then what it was before them).
     pub fn settings(launch: &LaunchConfig) -> Option<String> {
@@ -1007,7 +1021,8 @@ pub mod claude {
     /// Exact argv (without the program). `config_dir` holds [`PROMPT_FILE`] and
     /// [`MCP_CONFIG_FILE`]. `commands`: slash commands are on, for a process that runs only a
     /// compact turn (`/compact`); every other process has them off, so no turn's text is ever
-    /// read as a command or skill.
+    /// read as a command or skill, and has the turn limit ([`max_turns`]; a compact turn has its
+    /// own, the runner's `COMPACT_LIMIT`).
     pub fn args(launch: &LaunchConfig, config_dir: &str, session: &SessionArgs, commands: bool) -> Vec<String> {
         let mut a: Vec<String> = [
             "-p",
@@ -1030,6 +1045,7 @@ pub mod claude {
         a.push(allowed.join(","));
         if !commands {
             a.push("--disable-slash-commands".into());
+            a.extend(["--max-turns".into(), max_turns(launch).to_string()]);
         }
         if let Some(json) = settings(launch) {
             a.extend(["--settings".into(), json]);
@@ -1377,6 +1393,7 @@ mod tests {
             builtin_tools: tools.iter().map(|s| s.to_string()).collect(),
             system_prompt: prompt,
             compaction: None,
+            max_turns: None,
         }
     }
 
@@ -1395,7 +1412,8 @@ mod tests {
             "--strict-mcp-config", "--mcp-config", "/var/lib/nest/agents/agt_w/nest-mcp.json",
             "--permission-mode", "dontAsk", "--permission-prompts", "none",
             "--allowedTools", "mcp__nest__*,Agent,TaskCreate,TaskGet,TaskUpdate,TaskList,TodoWrite,WebSearch,WebFetch",
-            "--disable-slash-commands", "--append-system-prompt-file", "/var/lib/nest/agents/agt_w/nest-system-prompt.md",
+            "--disable-slash-commands", "--max-turns", "10000",
+            "--append-system-prompt-file", "/var/lib/nest/agents/agt_w/nest-system-prompt.md",
             "--session-id", "0b6c7f6e-8f4c-4a7b-9a51-2f1d3c4b5a69",
         ]
         .map(String::from)
@@ -1456,7 +1474,30 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--settings", r#"{"autoCompactEnabled":false,"autoCompactWindow":150000}"#]));
         let compact = claude::args(&l, "/c", &resume, true);
         assert!(!compact.iter().any(|a| a == "--disable-slash-commands"));
-        assert_eq!(compact.len(), args.len() - 1);
+        assert_eq!(compact.len(), args.len() - 3);
+    }
+
+    /// Every process but a compact turn's has the per-turn backstop: the launch's `max_turns`, else
+    /// the default (an absent field, from a control plane of the previous release, included).
+    #[test]
+    fn max_turns_args() {
+        let resume = claude::SessionArgs::Resume { path: "/s.jsonl".into(), fork: false };
+        let limit = |args: &[String]| args.iter().position(|a| a == "--max-turns").map(|i| args[i + 1].clone());
+        let mut l = launch(crate::control::SystemPrompt::Append { text: "w".into() }, &[]);
+        assert_eq!(limit(&claude::args(&l, "/c", &resume, false)).as_deref(), Some("10000"));
+        assert_eq!(claude::DEFAULT_MAX_TURNS, 10_000);
+        l.max_turns = Some(250);
+        assert_eq!(limit(&claude::args(&l, "/c", &resume, false)).as_deref(), Some("250"));
+        // 0 would make no sense as a limit: it reads as unset.
+        l.max_turns = Some(0);
+        assert_eq!(limit(&claude::args(&l, "/c", &resume, false)).as_deref(), Some("10000"));
+        // The compact turn's process has its own limit (`COMPACT_LIMIT`), and its argv is as before.
+        assert_eq!(limit(&claude::args(&l, "/c", &resume, true)), None);
+        // A launch written by a control plane of the previous release, without the field, gets the default.
+        let old: crate::control::LaunchConfig =
+            serde_json::from_value(serde_json::json!({"builtin_tools": [], "system_prompt": {"mode": "append", "text": "w"}})).unwrap();
+        assert_eq!(old.max_turns, None);
+        assert_eq!(limit(&claude::args(&old, "/c", &resume, false)).as_deref(), Some("10000"));
     }
 
     #[test]

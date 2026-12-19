@@ -232,6 +232,11 @@ export const LaunchConfig = z.object({
   builtin_tools: z.array(z.string()),
   system_prompt: SystemPrompt,
   compaction: Compaction.optional(),
+  /**
+   * The per-turn backstop (`--max-turns`): the most model calls one turn may make before Claude Code ends it.
+   * Absent: the runner's default (docs/agents/runner/). Bounds are `launchProblem`'s (lib/spec.ts).
+   */
+  max_turns: z.number().int().optional(),
 });
 export type LaunchConfig = z.output<typeof LaunchConfig>;
 /** A launch as a caller writes it (a template, an operator's spawn): `compaction` strict, as `CompactionInput`. */

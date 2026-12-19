@@ -5,8 +5,11 @@
 //! AgentDO is the only source of turns, and a turn is one user message on stdin (inbox messages
 //! reach the model through hooks, [`crate::mirror`]). So a `result` ends the running turn, except
 //! while the turn's last `Stop` hook blocked (a continuation is owed; Claude Code 2.1.316 emits no
-//! `result` before it) and the turn isn't being interrupted; an error `result` always ends it. A
-//! `result` with no turn running is ignored.
+//! `result` before it) and the turn isn't being interrupted; an error `result` (`is_error`, or any
+//! subtype but `success`: each of those ends Claude Code's loop) always ends it. A `result` with no
+//! turn running is ignored. One the per-turn backstop ended (`error_max_turns`: the launch's turn
+//! limit, docs/agents/runner/) ends the turn like any other, reported with that as its `stop_reason`;
+//! the process stays up for the next turn.
 //!
 //! A `compact` turn (docs/agents/compaction/) runs in a process of its own, the only kind started
 //! with slash commands on: its one message is `/compact`, and the process is closed as soon as the
@@ -23,6 +26,9 @@ use nest_protocol::model::{AgentEventBody, AgentState, ErrorBody, TurnId, TurnIn
 use tokio::time::Instant;
 
 use crate::stream;
+
+/// The `result` subtype of a turn the launch's turn limit (`--max-turns`) ended.
+pub const MAX_TURNS_SUBTYPE: &str = "error_max_turns";
 
 #[derive(Clone, Debug)]
 pub enum Input {
@@ -267,7 +273,9 @@ impl Brain {
 
     fn result(&mut self, r: &ResultMessage, now: Instant) -> Vec<Effect> {
         let Some(t) = &self.turn else { return vec![] };
-        if t.stop_blocked && !r.is_error && t.interrupt.is_none() {
+        // Any subtype but `success` ended Claude Code's loop, whatever `is_error` says: no continuation follows.
+        let ended_loop = r.is_error || r.subtype != "success";
+        if t.stop_blocked && !ended_loop && t.interrupt.is_none() {
             return vec![];
         }
         let (turn, context_tokens) = self.turn.take().map(|t| (Some(t.id), t.context_tokens)).unwrap_or_default();
@@ -279,7 +287,13 @@ impl Brain {
             self.exit_by(now);
         }
         let usage = stream::usage_from(&r.usage, Some(r.total_cost_usd));
-        let stop_reason = r.stop_reason.clone().unwrap_or_else(|| r.subtype.clone());
+        // The turn limit's `result` carries the last response's `stop_reason` (`tool_use`): reported as
+        // what ended the turn, so the trace shows the backstop fired.
+        let stop_reason = if r.subtype == MAX_TURNS_SUBTYPE {
+            r.subtype.clone()
+        } else {
+            r.stop_reason.clone().unwrap_or_else(|| r.subtype.clone())
+        };
         let mut fx = vec![
             Effect::Emit { body: AgentEventBody::TurnCompleted { stop_reason, usage: Some(usage), context_tokens }, turn: turn.clone() },
             Effect::Emit { body: AgentEventBody::StateChanged { state: AgentState::Idle, detail: None }, turn },
@@ -499,6 +513,53 @@ mod tests {
         b.step(run("t1"), now);
         b.step(Input::StopHook { blocked: true }, now);
         assert_eq!(shape(&b.step(result(true), now)), ["turn_completed t1", "idle t1"]);
+    }
+
+    fn limit_result(is_error: bool) -> Input {
+        Input::Result(
+            serde_json::from_value(serde_json::json!({"type": "result", "subtype": "error_max_turns", "is_error": is_error,
+                "num_turns": 10001, "duration_ms": 1, "total_cost_usd": 0.5, "usage": {"input_tokens": 3, "output_tokens": 1},
+                "stop_reason": "tool_use", "session_id": "s"}))
+            .unwrap(),
+        )
+    }
+
+    fn stop_reason(fx: &[Effect]) -> Option<&str> {
+        fx.iter().find_map(|e| match e {
+            Effect::Emit { body: AgentEventBody::TurnCompleted { stop_reason, .. }, .. } => Some(stop_reason.as_str()),
+            _ => None,
+        })
+    }
+
+    /// The per-turn backstop: Claude Code ends a runaway turn with an `error_max_turns` result and
+    /// keeps the process up. The turn completes (never retried), says why, and the next turn runs in
+    /// the same process.
+    #[test]
+    fn the_turn_limit_ends_the_turn_cleanly_and_says_so() {
+        for is_error in [true, false] {
+            let (mut b, now) = brain();
+            b.step(run("t1"), now);
+            let fx = b.step(limit_result(is_error), now);
+            assert_eq!(shape(&fx), ["turn_completed t1", "idle t1"]);
+            assert_eq!(stop_reason(&fx), Some("error_max_turns"));
+            assert!(!fx.iter().any(|e| matches!(e, Effect::CloseStdin | Effect::Exit(_) | Effect::KillGroup)), "{fx:?}");
+            assert_eq!(shape(&b.step(run("t2"), now)), ["turn_started t2", "working t2", "write t2"]);
+            // Other results keep their own stop reason.
+            assert_eq!(stop_reason(&b.step(result(false), now)), Some("end_turn"));
+        }
+    }
+
+    /// The limit can be hit in a continuation a blocked `Stop` owed: that result still ends the
+    /// turn, whatever its `is_error`, or the turn would never end.
+    #[test]
+    fn the_turn_limit_ends_the_turn_even_with_a_continuation_owed() {
+        for is_error in [true, false] {
+            let (mut b, now) = brain();
+            b.step(run("t1"), now);
+            b.step(Input::StopHook { blocked: true }, now);
+            assert_eq!(shape(&b.step(limit_result(is_error), now)), ["turn_completed t1", "idle t1"]);
+            assert_eq!(b.turn(), None);
+        }
     }
 
     #[test]

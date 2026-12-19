@@ -60,6 +60,7 @@ fn start_cmd(dir: &Path, agent: &str, tools: &[&str]) -> RunnerCommand {
             builtin_tools: tools.iter().map(|s| s.to_string()).collect(),
             system_prompt: SystemPrompt::Replace { text: "x".into() },
             compaction: None,
+            max_turns: None,
         },
         oauth_token: "tok-0123456789abcdef".into(),
         session_ws_url: "ws://127.0.0.1:1/x".into(),
