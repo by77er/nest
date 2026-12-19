@@ -60,9 +60,17 @@ export function nextFiring(at: number, every: number, now: number): number {
   return next > now ? next : at + (Math.floor((now - at) / every) + 1) * every;
 }
 
-/** The input a fired timer gives its agent (inside the inbox message's `Message from timer: …`). */
-export const timerFiredText = (name: string, note: string, every_ms?: number) =>
-  every_ms === undefined ? `timer "${name}" fired: ${note}` : `timer "${name}" fired (repeats every ${everyText(every_ms)}; timer_cancel stops it): ${note}`;
+/**
+ * The input a fired timer gives its agent (inside the inbox message's `Message from timer: …`), with the time
+ * it fired (`now`, in UTC to the minute), so an agent woken by it knows what time it is.
+ */
+export const timerFiredText = (name: string, note: string, now: number, every_ms?: number) =>
+  every_ms === undefined
+    ? `timer "${name}" fired at ${utcMinute(now)}: ${note}`
+    : `timer "${name}" fired at ${utcMinute(now)} (repeats every ${everyText(every_ms)}; timer_cancel stops it): ${note}`;
+
+/** A time as `2026-12-19 07:00 UTC`: compact, unambiguous, the same whatever the agent's locale. */
+export const utcMinute = (ms: number) => `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC`;
 
 /** An interval as a person says it: `90 minutes`, `2 hours`, `1 day`, or seconds when it isn't whole minutes. */
 export function everyText(ms: number): string {

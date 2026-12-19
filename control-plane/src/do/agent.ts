@@ -3166,7 +3166,7 @@ export class AgentDO extends DurableObject<Env> {
     const stopped = every !== undefined && quietSinceStop(info);
     // A firing already posted (an alarm retried after its post) completes as posted, whatever came since.
     const skip = (waiting || stopped) && !this.queue.messageFor(firing);
-    if (!skip) await this.postInbox(TIMER_SENDER, timerFiredText(name, row.note, every), false, firing);
+    if (!skip) await this.postInbox(TIMER_SENDER, timerFiredText(name, row.note, Date.now(), every), false, firing);
     // Re-read: only this timer moves on or goes (one set again or cancelled during the post is left as it is).
     let next: number | undefined;
     if (every === undefined) {
