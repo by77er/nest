@@ -81,6 +81,15 @@ fn result_events(r: &ResultMessage) -> Vec<AgentEventBody> {
     }
 }
 
+/// The message id of a main-loop model call's line (one line per content block, all with their
+/// call's id); a subagent's calls don't count toward the turn limit's.
+pub fn main_loop_call(out: &StreamOut) -> Option<&str> {
+    match out {
+        StreamOut::Assistant { message, parent_tool_use_id: None, .. } => message.get("id").and_then(Value::as_str),
+        _ => None,
+    }
+}
+
 /// Tokens in the context after this line, if it says: a main-loop request's input and output, or
 /// what a compaction left (`compact_boundary`'s `post_tokens`). A subagent's requests don't count.
 pub fn context_tokens(out: &StreamOut) -> Option<u64> {

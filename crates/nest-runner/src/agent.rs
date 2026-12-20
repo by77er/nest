@@ -492,6 +492,8 @@ struct Actor {
 impl Actor {
     fn new(rt: Arc<Runtime>, agent: Arc<Agent>, launch: Launch, proc: Proc, auth_method: String) -> Self {
         let timers = Timers { idle_grace: rt.cfg.idle_grace, interrupt_grace: rt.cfg.interrupt_grace, exit_grace: rt.cfg.exit_grace };
+        // Turns run only in processes with the turn limit (a compact turn takes no inbox).
+        agent.inner.lock().unwrap().mirror.set_limit(Some(claude::max_turns(&launch.launch)));
         Actor {
             rt,
             agent,
@@ -730,6 +732,9 @@ impl Actor {
                 }
             }
         }
+        if let Some(id) = stream::main_loop_call(&out) {
+            self.agent.inner.lock().unwrap().mirror.model_call(id);
+        }
         if let Some(n) = stream::context_tokens(&out) {
             self.step(Input::Context(n));
         }
@@ -835,6 +840,10 @@ mod tests {
     }
 
     fn bare_actor_with(hands: Option<nest_protocol::control::HandsBinding>) -> Bare {
+        bare_actor_full(hands, None)
+    }
+
+    fn bare_actor_full(hands: Option<nest_protocol::control::HandsBinding>, max_turns: Option<u32>) -> Bare {
         use nest_protocol::control::SystemPrompt;
         use nest_protocol::model::AgentId;
         let rt = Runtime::new(crate::Config::default());
@@ -843,7 +852,7 @@ mod tests {
         let agent = Agent::new(AgentId("agt_t".into()), nest_protocol::model::Epoch(1), std::env::temp_dir(), hands, vec![], 0, cmd_tx, out_tx);
         assert!(rt.register(agent.clone(), rt.fence_gen()).is_ok());
         let (stdin_tx, stdin) = mpsc::channel(STDIN_QUEUE);
-        let launch = LaunchConfig { model: None, effort: None, builtin_tools: vec![], system_prompt: SystemPrompt::Append { text: String::new() }, compaction: None, max_turns: None };
+        let launch = LaunchConfig { model: None, effort: None, builtin_tools: vec![], system_prompt: SystemPrompt::Append { text: String::new() }, compaction: None, max_turns };
         let proc = Proc { pid: 0, stdin: StdinWriter { tx: Some(stdin_tx), task: None } };
         let mut actor = Actor::new(rt, agent, Launch { launch, config_dir: String::new(), env: vec![] }, proc, "oauth_token".into());
         actor.auth_reported = true;
@@ -1060,6 +1069,36 @@ mod tests {
         assert_eq!(b.events(), [(t1.clone(), "working"), (t1.clone(), "inbox_delivered")]);
         assert_eq!(b.hook(json!({"hook_event_name": "Stop", "stop_hook_active": false})).await.decision, None, "already delivered");
         assert_eq!(b.events(), [(t1, "idle")]);
+    }
+
+    /// Under the turn limit, a message arriving in the turn's last two model calls isn't handed
+    /// out (the limit would end the turn before the model read it) and isn't confirmed, so AgentDO
+    /// queues it as the next turn. A subagent's calls and a call's extra lines don't count.
+    #[tokio::test]
+    async fn near_the_turn_limit_an_inbox_message_waits_for_the_next_turn() {
+        let mut b = bare_actor_full(None, Some(3));
+        b.actor.handle(run_turn("t1"));
+        b.events();
+        let call = |id: &str, sub: bool| {
+            let mut l = json!({"type": "assistant", "session_id": "s", "message": {"id": id, "role": "assistant",
+                "content": [{"type": "tool_use", "id": format!("toolu_{id}"), "name": "mcp__nest__Bash", "input": {}}]}});
+            if sub {
+                l["parent_tool_use_id"] = json!("toolu_parent");
+            }
+            AgentCmd::Line(l.to_string())
+        };
+        let boundary = json!({"hook_event_name": "PostToolUse", "tool_name": "mcp__nest__Bash"});
+        b.actor.handle(call("msg_1", false));
+        b.actor.handle(call("msg_1", false));
+        b.actor.handle(call("msg_sub", true));
+        b.actor.agent.set_cache(cache(vec![msg("m1")], 1));
+        assert!(b.hook(boundary.clone()).await.hook_specific_output.is_some(), "the first call of three: handed out");
+        b.actor.handle(call("msg_2", false));
+        b.actor.agent.set_cache(cache(vec![msg("m1"), msg("m2")], 2));
+        assert_eq!(b.hook(boundary).await, Default::default(), "the second call of three: held");
+        assert_eq!(b.hook(json!({"hook_event_name": "Stop", "stop_hook_active": false})).await.decision, None, "held at Stop too");
+        let delivered = b.events().into_iter().filter(|(_, k)| *k == "inbox_delivered").count();
+        assert_eq!(delivered, 1, "m2 stays unconfirmed");
     }
 
     /// A subagent's PostToolUse hands out nothing: its context would reach the subagent, not the

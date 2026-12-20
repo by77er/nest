@@ -7,6 +7,11 @@
 //! - At `Stop`, as `decision: block`, up to `max_stop_continuations` per stop chain.
 //! - Only while a turn takes inbox ([`crate::brain::Brain::takes_inbox`]). A message the running
 //!   turn never handed out stays unconfirmed, and AgentDO queues it again when the turn completes.
+//! - Not in a turn's last two model calls under its turn limit (`--max-turns`, docs/agents/runner/):
+//!   the limit ends the turn after the last call's tools run, so a message handed out with them, or
+//!   at a `Stop` that would need one call more, would be confirmed and never read. Held back, it is
+//!   the next turn. Two, not one: calls are counted from Claude Code's stdout, which a hook can
+//!   overtake by the line in flight.
 //! - A message with files only once they are in the sandbox, or have failed ([`crate::files`]);
 //!   it then carries a line for each file that failed.
 
@@ -21,6 +26,12 @@ pub struct InboxMirror {
     open: bool,
     delivered: HashSet<MessageId>,
     stop_continuations: u32,
+    /// The process's turn limit (`--max-turns`); `None` for a process without one.
+    limit: Option<u32>,
+    /// Main-loop model calls the running turn has made, and the last one's message id (each
+    /// content block comes on a line of its own, all with their call's id).
+    calls: u32,
+    last_call: Option<String>,
     /// Messages whose files were started on their way into the sandbox: `None` while on their
     /// way, then the lines to add (one per file that failed).
     files: HashMap<MessageId, Option<Vec<String>>>,
@@ -30,15 +41,35 @@ impl InboxMirror {
     pub fn set_open(&mut self, open: bool) {
         if open && !self.open {
             self.stop_continuations = 0;
+            self.calls = 0;
+            self.last_call = None;
         }
         self.open = open;
+    }
+
+    /// The turn limit of the process the turns run in.
+    pub fn set_limit(&mut self, limit: Option<u32>) {
+        self.limit = limit;
+    }
+
+    /// A main-loop assistant line with message id `id`: a new id is a new model call.
+    pub fn model_call(&mut self, id: &str) {
+        if self.open && self.last_call.as_deref() != Some(id) {
+            self.calls += 1;
+            self.last_call = Some(id.to_string());
+        }
+    }
+
+    /// The turn is in its last two model calls (see the module doc): nothing is handed out.
+    fn near_limit(&self) -> bool {
+        self.limit.is_some_and(|l| self.calls.saturating_add(1) >= l)
     }
 
     /// Everything pending (at `PostToolUse`), marked delivered. Never an `interrupt` message: it cuts
     /// the turn short and is AgentDO's to queue as the next one, which a hook racing the actor's
     /// interrupt must not pre-empt.
     pub fn take(&mut self, cache: Option<&AgentCache>) -> Vec<InboxMessage> {
-        if !self.open {
+        if !self.open || self.near_limit() {
             return Vec::new();
         }
         let pending: Vec<InboxMessage> = cache
@@ -138,6 +169,47 @@ mod tests {
         // Gone from the cache: forgotten.
         m.files_to_start(Some(&cache(&[])));
         assert!(m.files.is_empty());
+    }
+
+    /// Under a turn limit, nothing is handed out in the turn's last two model calls, at a tool
+    /// boundary or at `Stop`, so the limit can't end a turn with a message confirmed but unread;
+    /// lines of one call count once, and the next turn counts from zero.
+    #[test]
+    fn nothing_goes_out_in_the_last_two_calls_under_a_turn_limit() {
+        let mut m = InboxMirror::default();
+        m.set_limit(Some(4));
+        m.set_open(true);
+        m.model_call("msg_1");
+        m.model_call("msg_1");
+        m.model_call("msg_2");
+        assert_eq!(ids(&m.take(Some(&cache(&["m1"])))), ["m1"], "two calls of four: still out");
+        m.model_call("msg_3");
+        assert!(m.take(Some(&cache(&["m1", "m2"]))).is_empty(), "the third call of four: held");
+        assert!(m.take_at_stop(Some(&cache(&["m1", "m2"])), false).is_empty(), "held at Stop too");
+        // The next turn starts its count over.
+        m.set_open(false);
+        m.set_open(true);
+        m.model_call("msg_4");
+        assert_eq!(ids(&m.take(Some(&cache(&["m1", "m2"])))), ["m2"]);
+        // Without a limit (a compact turn's process), the count never holds anything back.
+        let mut free = InboxMirror::default();
+        free.set_open(true);
+        for i in 0..100 {
+            free.model_call(&format!("msg_{i}"));
+        }
+        assert_eq!(ids(&free.take(Some(&cache(&["m1"])))), ["m1"]);
+    }
+
+    /// A limit of 1 or 2 leaves no call to hand anything out in: every message is a turn of its own.
+    #[test]
+    fn a_limit_of_two_or_less_hands_nothing_out() {
+        for limit in [1, 2] {
+            let mut m = InboxMirror::default();
+            m.set_limit(Some(limit));
+            m.set_open(true);
+            m.model_call("msg_1");
+            assert!(m.take(Some(&cache(&["m1"]))).is_empty(), "limit {limit}");
+        }
     }
 
     fn delivery(id: &str) -> nest_protocol::control::FileDelivery {
