@@ -13,8 +13,8 @@ REGION="@REGION@"
 CLAUDE_VERSION="2.1.325"
 # cloudflared: the host's Cloudflare Tunnel, run by nestd when enrollment hands it a tunnel token.
 # A GitHub release binary, pinned by version and checksum (never committed to the repo).
-CLOUDFLARED_VERSION="2026.11.2"
-CLOUDFLARED_SHA256="56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf"
+CLOUDFLARED_VERSION="2026.12.0"
+CLOUDFLARED_SHA256="55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef"
 PACKAGES="nftables iproute util-linux bubblewrap e2fsprogs xfsprogs zstd"
 export HOME=/root
 
