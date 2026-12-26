@@ -161,3 +161,20 @@ python3 -I dev/cloud-checks/lifecycle_check.py
 | **Costs** | a few minutes of a spot sandbox host and brain host from a cold cell, and five short Haiku turns (three for the parent, one per child) |
 
 **Run (2026-11-01, `use1`, after #82's deploy):** 20/20 passed in under three minutes; live sandboxes 0 before and after.
+
+## Local memory sharing experiment
+
+[cow_memory.py](cow_memory.py) runs offline on Linux. It never calls the control plane. The default command maps one 32 MiB file four times with private writes, touches every page, then writes every fourth page in each mapping. It checks that writes stay private. Compare summed RSS with proportional set size (PSS), which apportions shared pages across mappings. The process can retain the original dirty file pages in the host cache even after they leave its PSS.
+
+```sh
+python3 -I dev/cloud-checks/cow_memory.py
+```
+
+On a disposable KVM test host with Firecracker v1.17.0 and curl in PATH, use a trusted test kernel and a self-contained initramfs whose init stays alive and repeats a representative workload. This runs Firecracker directly without a jailer. Use only non-sensitive fixtures on an isolated machine. There are no drives, network devices or vsock. Allow enough RAM for every guest to dirty its full allocation.
+
+```sh
+python3 -I dev/cloud-checks/cow_memory.py --kernel /path/vmlinux --initrd /path/initramfs.cpio \
+  --warm 10 --mib 512 --count 4 --samples 60
+```
+
+After the warm-up interval the probe pauses the seed, writes a full snapshot and exits the seed VMM. Each new VMM restores from the same read-only memory file via the [File backend](https://github.com/firecracker-microvm/firecracker/blob/v1.17.0/docs/snapshotting/snapshot-support.md). The output sums VMM memory in KiB each second. The timer does not establish guest readiness. Confirm the fixture behaves as expected independently. PSS excludes unmapped cache and kernel costs. Compare to separate cold boots under the same load before estimating savings. The probe neither changes placement nor restores production identities.
