@@ -127,6 +127,9 @@ example : hasInstanceStore "c8id.large" ∧ hasInstanceStore "i7i.large" ∧ !ha
 /-- The same for its brain hosts and `BrainTypesOnly`. -/
 theorem brain_launch_types_within_iam : use1.brainLaunchTypesAllowed = true := by decide
 
+-- Increase runner capacity without relaxing guest memory admission or adding hosts.
+example : use1.brainMaxHosts * use1.maxBrainsPerHost = 48 ∧ use1.memoryCommitPct = 100 := by decide
+
 /-- The brain families are not the sandbox families: a brain template can never launch an 8i
 instance and the sandbox template never a brain type. -/
 example : use1.brainLaunchTypes.all (fun t => !use1.allowsSandboxType t)

@@ -39,9 +39,9 @@ def use1 : CellSpec :=
     -- 12 is what to expect, 8 on the on-demand fallback. 12 was sized at 150%, for 24. 24 vCPU, with the brain hosts' 6 under the account's 32 spot vCPUs; its 16 on-demand
     -- vCPUs stop the fallback at 8 hosts (Service Quotas, 2026-11-18).
     -- 16 Haiku brains ran on a t3a.medium in the stress test (dev/cloud-checks/stress-2026-10-31.md;
-    -- about 105 MB each, CPU peaking near 60%), so 12 leaves room for heavier sessions, and 3 hosts
-    -- hold 36.
+    -- about 105 MB each, CPU peaking near 60%), so trial 48 slots across 3 hosts. Check RSS and CPU credits
+    -- with long sessions before treating all 48 slots as sustainable.
     maxHosts := 12
-    maxBrainsPerHost := 12 }
+    maxBrainsPerHost := 16 }
 
 end Cell
