@@ -1,0 +1,153 @@
+//! One local incarnation, using the state order in nestd-core/src/lifecycle.rs.
+#![targets("x86_64-linux")]
+#![total]
+
+/// 0 waits for boot, 1 fences the VM, 2 ignores a terminal incarnation.
+pub fn vm_exited(state: u8) -> u8
+    ensures { state < 2 → result ≡ 0 }
+    ensures { 2 ≤ state → state < 6 → result ≡ 1 }
+    ensures { 6 ≤ state → result ≡ 2 }
+{
+    if state < 2 { return 0; }
+    if state < 6 { return 1; }
+    2
+}
+
+/// 0 create, 1 already running, 2 fenced here, 3 newer here, 4 supersede.
+/// Actions 3 and 4 refer to local. Preserve H-B2 for compatibility testing.
+pub fn admit_create(tombstone: bool, present: bool, local: u64, state: u8, epoch: u64) -> u8
+    ensures { tombstone ≡ true → result ≡ 2 }
+    ensures { result ≡ 0 → present ≡ false }
+    ensures { result ≡ 1 → (local ≡ epoch) × (state ≡ 2) }
+    ensures { result ≡ 3 → epoch < local }
+    ensures { result ≡ 4 → local ≤ epoch }
+    ensures { tombstone ≡ false → present ≡ false → result ≡ 0 }
+    ensures { tombstone ≡ false → present ≡ true → epoch < local → result ≡ 3 }
+    ensures { tombstone ≡ false → present ≡ true → local < epoch → result ≡ 4 }
+    ensures { result < 5 }
+{
+    if tombstone { return 2; }
+    if !present { return 0; }
+    if local == epoch && state == 2 { return 1; }
+    if local == epoch && state == 7 { return 2; }
+    if local > epoch { return 3; }
+    4
+}
+
+pub struct Transition {
+    pub state: u8,
+    pub vm: u8,
+    pub before: u8,
+    pub refusal: u8,
+}
+
+/// State order is that of STATES. VM: 0 absent, 1 running, 2..5 paused
+/// by suspend/archive/checkpoint/fence. The same codes name pause holders.
+/// Refusal 1 carries the unchanged state, 2 the VM and 3 the VM's holder.
+pub fn step(state: u8, vm: u8, before: u8, input: u8) -> Transition
+    ensures { 0 < result.refusal → (result.state ≡ state) × (result.vm ≡ vm) × (result.before ≡ before) }
+    ensures { input ≡ 13 → result.refusal ≡ 0 → (state ≡ 3) × (result.state ≡ 4) × ((vm ≡ 0) ⊎ (vm ≡ 2)) }
+    ensures { input ≡ 15 → result.refusal ≡ 0 → (state ≡ 4) × (vm ≡ 1) × (result.state ≡ 2) }
+    ensures { input ≡ 19 → result.state ≡ 7 }
+    ensures { input ≡ 9 → result.vm ≡ 0 }
+    ensures { input ≡ 20 → result.state ≡ 8 }
+    ensures { state ≡ 7 → input < 20 → result.state ≡ 7 }
+    ensures { state < 10 → vm < 6 → before < 10 → (result.state < 10) × (result.vm < 6) × (result.before < 10) }
+    ensures { result.refusal < 4 }
+    ensures { input ≡ 14 → result.refusal ≡ 0 → (state ≡ 3) × (vm ≡ 1) × (result.state ≡ 2) }
+{
+    if input == 0 {
+        if state != 0 && state != 1 && state != 4 && state != 7 { return Transition { state, vm, before, refusal: 1 }; }
+        if vm != 0 { return Transition { state, vm, before, refusal: 2 }; }
+        return Transition { state, vm: 1, before, refusal: 0 };
+    }
+    if input <= 4 {
+        let by = input + 1;
+        if vm == 0 {
+            if by == 5 { return Transition { state, vm, before, refusal: 0 }; }
+            return Transition { state, vm, before, refusal: 2 };
+        }
+        if state == 7 { return Transition { state, vm: 5, before, refusal: 0 }; }
+        if vm == 1 || vm == by || by == 5 || (vm == 2 && by == 3) {
+            return Transition { state, vm: by, before, refusal: 0 };
+        }
+        return Transition { state, vm, before, refusal: 3 };
+    }
+    if input <= 8 {
+        if vm < 2 { return Transition { state, vm, before, refusal: 2 }; }
+        // H-B4: the shadow table allows an outstanding unpause over a fence.
+        if vm == input - 3 || vm == 5 {
+            return Transition { state, vm: 1, before, refusal: 0 };
+        }
+        return Transition { state, vm, before, refusal: 3 };
+    }
+    if input == 9 { return Transition { state, vm: 0, before, refusal: 0 }; }
+    if input == 10 {
+        if state > 1 { return Transition { state, vm, before, refusal: 1 }; }
+        if vm != 1 { return Transition { state, vm, before, refusal: 2 }; }
+        return Transition { state: 2, vm, before, refusal: 0 };
+    }
+    if input == 11 {
+        if state > 1 { return Transition { state, vm, before, refusal: 1 }; }
+        return Transition { state: 9, vm, before, refusal: 0 };
+    }
+    if input == 12 {
+        if state != 2 { return Transition { state, vm, before, refusal: 1 }; }
+        return Transition { state: 3, vm, before, refusal: 0 };
+    }
+    if input == 13 {
+        if state != 3 { return Transition { state, vm, before, refusal: 1 }; }
+        if vm != 0 && vm != 2 { return Transition { state, vm, before, refusal: 2 }; }
+        return Transition { state: 4, vm, before, refusal: 0 };
+    }
+    if input == 14 {
+        if state != 3 { return Transition { state, vm, before, refusal: 1 }; }
+        if vm != 1 { return Transition { state, vm, before, refusal: 2 }; }
+        return Transition { state: 2, vm, before, refusal: 0 };
+    }
+    if input == 15 {
+        if state != 4 { return Transition { state, vm, before, refusal: 1 }; }
+        if vm != 1 { return Transition { state, vm, before, refusal: 2 }; }
+        return Transition { state: 2, vm, before, refusal: 0 };
+    }
+    if input == 16 {
+        if state != 2 && state != 4 { return Transition { state, vm, before, refusal: 1 }; }
+        return Transition { state: 5, vm, before: state, refusal: 0 };
+    }
+    if input == 17 {
+        if state != 5 { return Transition { state, vm, before, refusal: 1 }; }
+        return Transition { state: 6, vm, before, refusal: 0 };
+    }
+    if input == 18 {
+        if state != 5 { return Transition { state, vm, before, refusal: 1 }; }
+        if before == 2 && vm == 1 { return Transition { state: 2, vm, before, refusal: 0 }; }
+        if before == 4 && (vm == 2 || vm == 3) {
+            return Transition { state: 4, vm: 2, before, refusal: 0 };
+        }
+        if before == 4 && vm == 0 {
+            return Transition { state: 4, vm, before, refusal: 0 };
+        }
+        return Transition { state, vm, before, refusal: 2 };
+    }
+    if input == 19 && state != 7 {
+        return Transition { state: 7, vm, before, refusal: 0 };
+    }
+    if input == 20 { return Transition { state: 8, vm, before, refusal: 0 }; }
+    Transition { state, vm, before, refusal: 1 }
+}
+
+/// After a mismatch Rust follows the shell's observed state and VM effect.
+/// The caller sets both state and before_archive to the reported state.
+pub fn follow_vm(vm: u8, input: u8) -> u8
+    ensures { input ≡ 0 → result ≡ 1 }
+    ensures { 1 ≤ input → input ≤ 4 → result ≡ input + 1 }
+    ensures { 5 ≤ input → input ≤ 8 → result ≡ 1 }
+    ensures { input ≡ 9 → result ≡ 0 }
+    ensures { 10 ≤ input → result ≡ vm }
+{
+    if input == 0 { return 1; }
+    if input <= 4 { return input + 1; }
+    if input <= 8 { return 1; }
+    if input == 9 { return 0; }
+    vm
+}

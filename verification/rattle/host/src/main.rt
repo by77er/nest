@@ -1,0 +1,142 @@
+//! Single-sandbox local driver. The input is a trusted supervisor trace.
+//! Only this process writes the disk. No real guest, network or clock.
+#![dialect(Rust)]
+use std::fs::{self, File};
+use std::io::{self, Write};
+
+fn persist(path: &str, bytes: &[u8]) -> io::Result<()> {
+    let mut temp = File::create("pending")?;
+    temp.write_all(bytes)?;
+    temp.sync_all()?;
+    fs::rename("pending", path)?;
+    File::open(".")?.sync_all()
+}
+
+struct Host {
+    epoch: u64,
+    request: u64,
+    state: u8,
+    vm: u8,
+    published: bool,
+}
+
+impl Host {
+    fn step(&mut self, input: u8) {
+        let lifecycle::Transition { state, vm, before: _, refusal } = lifecycle::step(self.state, self.vm, 0, input);
+        assert_eq!(refusal, 0);
+        self.state = state;
+        self.vm = vm;
+    }
+
+    fn handle(&mut self, op: &str, epoch: u64, mono: u64, boot: u64, id: u64, data: &str) -> io::Result<&'static str> {
+        if self.state == 7 { return Ok("fenced"); }
+        if epoch != self.epoch { return Ok("stale"); }
+        let live = lease::check(mono, boot) > 0;
+        if !live || op == "fence" {
+            self.step(19);
+            self.step(9);
+            return Ok("fenced");
+        }
+        match op {
+            "write" if self.state == 2 => {
+                persist("disk", data.as_bytes())?;
+                Ok("written")
+            }
+            "begin" if self.state == 2 && id > self.request => {
+                self.request = id;
+                self.step(12);
+                self.step(1);
+                self.published = false;
+                Ok("paused")
+            }
+            "publish" if self.state == 3 && id == self.request && !self.published => {
+                // A failed read is never an empty commit. A failed publication
+                // leaves the outcome uncertain and cannot authorize a stop.
+                let disk = fs::read("disk")?;
+                persist("head", &disk)?;
+                self.published = true;
+                Ok("published")
+            }
+            "ack" | "timeout" | "abort" if self.state == 3 => {
+                let outcome = if op == "timeout" { 0 }
+                    else if op == "ack" && self.published { 1 }
+                    else if op == "abort" && !self.published { 2 }
+                    else { return Ok("refused"); };
+                match pressure::authorize(mono, boot, self.epoch, self.request, epoch, id, self.vm == 2, self.state == 3, self.published, outcome) {
+                    1 => {
+                        self.step(9);
+                        self.step(13);
+                        Ok("suspended")
+                    }
+                    2 => {
+                        self.step(5);
+                        self.step(14);
+                        Ok("running")
+                    }
+                    4 => Ok("pending"),
+                    _ => Ok("refused"),
+                }
+            }
+            "wake" if self.state == 4 => {
+                persist("disk", &fs::read("head")?)?;
+                self.step(0);
+                self.step(15);
+                Ok("running")
+            }
+            "read" if self.state == 2 => {
+                println!("data {}", fs::read_to_string("disk")?);
+                Ok("running")
+            }
+            _ => Ok("refused"),
+        }
+    }
+}
+
+fn main() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 3 { panic!("expected init|restore and epoch"); }
+    let epoch: u64 = args[2].parse().expect("epoch");
+    let dir = File::open(".")?;
+    dir.try_lock().expect("one writer per local sandbox");
+    let known = fs::exists("epoch")?;
+    let last = if known { fs::read_to_string("epoch")?.parse::<u64>().expect("bad epoch") } else { 0 };
+    if incarnation::refuses(known, last, epoch) { panic!("stale epoch"); }
+    match args[1].as_str() {
+        "init" if !known && !fs::exists("head")? && !fs::exists("disk")? => persist("head", b"")?,
+        "restore" if known => (),
+        _ => panic!("invalid creation or restore"),
+    }
+    let saved = fs::read("head")?;
+    // Keep divergent local work under the previous epoch. Restore only
+    // from the committed head. Rename before changing the epoch so a
+    // restart between operations cannot misattribute the old bytes.
+    if known && fs::exists("disk")? && fs::read("disk")? != saved {
+        let orphan = format!("salvage-{last}");
+        if fs::exists(orphan.as_str())? { panic!("salvage conflict"); }
+        fs::rename("disk", orphan.as_str())?;
+        dir.sync_all()?;
+    }
+    persist("epoch", epoch.to_string().as_bytes())?;
+    persist("disk", &saved)?;
+    let mut host = Host { epoch, request: 0, state: 0, vm: 0, published: false };
+    host.step(0);
+    host.step(10);
+    let stdin = io::stdin();
+    loop {
+        let mut line = String::new();
+        if stdin.read_line(&mut line)? == 0 { break; }
+        let mut fields = line.trim_end().splitn(6, ' ');
+        let op = fields.next().unwrap_or("");
+        let nums = (fields.next().and_then(|s| s.parse::<u64>().ok()),
+                    fields.next().and_then(|s| s.parse::<u64>().ok()),
+                    fields.next().and_then(|s| s.parse::<u64>().ok()),
+                    fields.next().and_then(|s| s.parse::<u64>().ok()));
+        if let (Some(e), Some(m), Some(b), Some(id)) = nums {
+            let status = host.handle(op, e, m, b, id, fields.next().unwrap_or(""))?;
+            println!("{}", status);
+        } else { println!("invalid"); }
+        io::stdout().flush()?;
+    }
+    drop(dir);
+    Ok(())
+}

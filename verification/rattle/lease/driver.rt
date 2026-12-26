@@ -1,0 +1,11 @@
+#![dialect(Rust)]
+use lease::check;
+
+fn main() {
+    let bounds = [0u64, 1, 2, 249, 250, 251, 999, 5000, 4294967296, 9223372036854775808, 18446744073709551615];
+    for &mono in &bounds {
+        for &boot in &bounds {
+            println!("{} {} {}", mono, boot, check(mono, boot));
+        }
+    }
+}

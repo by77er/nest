@@ -1,0 +1,29 @@
+//! Differential driver. The library is the proof target.
+#![dialect(Rust)]
+
+fn main() {
+    for state in 0u8..10 {
+        println!("exit {} {}", state, lifecycle::vm_exited(state));
+        for vm in 0u8..6 {
+            for input in 0u8..21 {
+                println!("follow {} {} {} {}", state, vm, input, lifecycle::follow_vm(vm, input));
+            }
+            for before in 0u8..10 {
+                for input in 0u8..21 {
+                    let lifecycle::Transition { state: s, vm: v, before: b, refusal } = lifecycle::step(state, vm, before, input);
+                    println!("step {} {} {} {} {} {} {} {}", state, vm, before, input, s, v, b, refusal);
+                }
+            }
+        }
+        for tombstone in [false, true] {
+            for present in [false, true] {
+                for local in [0u64, 1, 2, u64::MAX] {
+                    for epoch in [0u64, 1, 2, u64::MAX] {
+                        let a = lifecycle::admit_create(tombstone, present, local, state, epoch);
+                        println!("admit {} {} {} {} {} {}", state, tombstone, present, local, epoch, a);
+                    }
+                }
+            }
+        }
+    }
+}

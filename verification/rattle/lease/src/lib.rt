@@ -1,0 +1,15 @@
+//! A zero result fences the host. A positive result is the delay, in milliseconds,
+//! before rechecking the remaining lease on both clocks.
+#![targets("x86_64-linux")]
+#![total]
+
+pub fn check(remaining_mono_ms: u64, remaining_boot_ms: u64) -> u64
+    ensures { result ≡ min (min remaining_mono_ms remaining_boot_ms) 250 }
+    ensures { remaining_boot_ms ≡ 0 → result ≡ 0 }
+    ensures { remaining_mono_ms ≡ 0 → result ≡ 0 }
+    ensures { 0 < remaining_mono_ms → 0 < remaining_boot_ms → 0 < result }
+    ensures { (result ≤ remaining_boot_ms) × (result ≤ remaining_mono_ms) × (result ≤ 250) }
+{
+    let first = if remaining_mono_ms <= remaining_boot_ms { remaining_mono_ms } else { remaining_boot_ms };
+    if first < 250 { first } else { 250 }
+}

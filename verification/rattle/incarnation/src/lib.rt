@@ -1,0 +1,79 @@
+//! Decisions about one sandbox's epochs, recovery and retirement.
+//! The host supplies tombstone lookups, directory parsing and manifest equality.
+
+#![targets("x86_64-linux")]
+#![total]
+
+/// A fence never lowers an existing tombstone. Use an explicit tag since zero is valid.
+pub fn fenced_after(present: bool, fenced: u64, epoch: u64) -> u64
+    ensures { result ≡ cond present (max fenced epoch) epoch }
+    ensures { epoch ≤ result }
+    ensures { present ≡ true → fenced ≤ result }
+{
+    if present && epoch < fenced { fenced } else { epoch }
+}
+
+pub fn refuses(present: bool, fenced: u64, epoch: u64) -> bool
+    ensures { result ≡ (present && leb epoch fenced) }
+{
+    present && epoch <= fenced
+}
+
+pub fn destroy_prunes(fenced: u64, destroyed: u64) -> bool
+    ensures { result ≡ leb fenced destroyed }
+{
+    fenced <= destroyed
+}
+
+pub fn run_prunes(fenced: u64, running: u64) -> bool
+    ensures { result ≡ ltb fenced running }
+{
+    fenced < running
+}
+
+/// Read 0=this incarnation, 1=another, 2=unusable, 3=unreadable.
+/// Unknown tags follow unreadable. Return 0=found, 1=remove, 2=keep.
+pub fn disposition(read: u8) -> u8
+    ensures { result ≡ cond (eqb read 0) 0 (cond (leb read 2) 1 2) }
+{
+    if read == 0 { 0 } else if read <= 2 { 1 } else { 2 }
+}
+
+/// Return 0=current, 1=other (the caller retains version), 2=missing.
+pub fn meta_version(present: bool, version: u64, current: u64) -> u8
+    ensures { result ≡ cond present (cond (eqb version current) 0 1) 2 }
+{
+    if !present { 2 } else if version == current { 0 } else { 1 }
+}
+
+pub fn deletes_unreported(clean: bool, unanswered: bool) -> bool
+    ensures { result ≡ (clean && not unanswered) }
+{
+    clean && !unanswered
+}
+
+/// Rust Duration values are converted to nanoseconds, clamped to u64::MAX.
+/// Anything at least 150 seconds doubles to the five-minute cap.
+pub fn retire_backoff_ns(nanos: u64) -> u64
+    ensures { result ≡ min (nanos + nanos) 300000000000 }
+{
+    if nanos >= 150000000000 { 300000000000 } else { nanos + nanos }
+}
+
+pub fn salvage_retryable(retryable: bool, parent_mismatch: bool) -> bool
+    ensures { result ≡ (retryable || parent_mismatch) }
+{
+    retryable || parent_mismatch
+}
+
+pub fn reask_failure_ends_commit(salvage: bool, reasked_salvage: bool, refused: bool) -> bool
+    ensures { result ≡ not (refused && salvage && not reasked_salvage) }
+{
+    !(refused && salvage && !reasked_salvage)
+}
+
+pub fn nothing_to_salvage(salvage: bool, has_head: bool, equal: bool) -> bool
+    ensures { result ≡ (salvage && has_head && equal) }
+{
+    salvage && has_head && equal
+}

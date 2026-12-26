@@ -1,0 +1,9 @@
+/// A small proof-linked executable with no I/O or runtime imports.
+fn main() -> u8
+    ensures { result ≡ 0 }
+{
+    let good = authorize(4, 8, 1, 2, 1, 2, true, true, true, 1);
+    let stale = authorize(4, 8, 1, 2, 1, 1, true, true, true, 1);
+    let expired = authorize(4, 0, 1, 2, 1, 2, true, true, true, 1);
+    if check(4, 8) == 4 && !refuses(true, 0, 1) && vm_exited(2) == 1 && good == 1 && stale != 1 && expired == 3 { 0 } else { 1 }
+}

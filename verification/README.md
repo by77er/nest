@@ -13,6 +13,7 @@ Formal models, proofs and checkers of nest's protocols. Docs: [docs/verification
 | `tla/host-drain/` | TLA+/TLC | A sandbox host's forced drain: the spot notice or an operator's request, evictions, stale incarnations, the retirement, and AWS's deadline (2026-11-18) | `run.sh --only tla` |
 | `lean/` | Lean 4 (core, v4.33.1) | SandboxDO's commit chain and the object-store GC: proved invariants and checked counterexamples | `lake build` in `lean/` |
 | `stateright/` | Stateright 0.31.0 | FleetDO → nestd command delivery at `edf6829`, and two fixes (superseded by `nestd/check/`) | `cargo test --release` in `stateright/` (its own workspace) |
+| [rattle/](rattle/) | Rattle and Rust | Host decisions, a proof-linked example and a local suspension driver | `cd rattle && ./check.sh` |
 | `nestd/check/` | Stateright 0.31.0 | nestd's real fleet-link core and lease decision composed with a FleetDO peer model ([README](nestd/check/README.md)) | `cargo test --release` in `nestd/check/` (its own workspace) |
 | `nestd/fuzz/` | cargo-fuzz | Every parser nestd runs on input from across a trust boundary ([README](nestd/fuzz/README.md)) | `cargo fuzz` in `nestd/fuzz/` (its own workspace, a pinned nightly) |
 | `repro/` | vitest | Reproductions of model counterexamples against the real Durable Objects. Not part of `npm test`; copy one into `control-plane/test/` to run it | — |

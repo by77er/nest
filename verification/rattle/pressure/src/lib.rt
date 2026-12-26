@@ -1,0 +1,53 @@
+//! One incarnation. Decisions use observations supplied by the effect driver.
+#![targets("x86_64-linux")]
+#![total]
+
+/// The reservation is single-use. Replays must match both identifiers.
+pub fn current(epoch: u64, request: u64, reply_epoch: u64, reply_request: u64) -> bool
+    ensures { result ≡ true → epoch ≡ reply_epoch }
+    ensures { result ≡ true → request ≡ reply_request }
+    ensures { epoch ≡ reply_epoch → request ≡ reply_request → result ≡ true }
+{
+    if epoch != reply_epoch { return false; }
+    request == reply_request
+}
+
+/// 0 discard, 1 stop, 2 roll back, 3 fence, 4 wait for a definitive outcome.
+/// A timeout cannot distinguish an accepted publication from a failed one.
+pub fn decide(live: bool, matching: bool, paused: bool, frozen: bool, outcome: u8) -> u8
+    ensures { result ≡ 1 → live ≡ true }
+    ensures { result ≡ 1 → matching ≡ true }
+    ensures { result ≡ 1 → paused ≡ true }
+    ensures { result ≡ 1 → frozen ≡ true }
+    ensures { result ≡ 1 → outcome ≡ 1 }
+    ensures { live ≡ false → result ≡ 3 }
+    ensures { live ≡ true → matching ≡ false → result ≡ 0 }
+    ensures { live ≡ true → matching ≡ true → paused ≡ true → frozen ≡ true → outcome ≡ 1 → result ≡ 1 }
+    ensures { live ≡ true → matching ≡ true → paused ≡ true → frozen ≡ true → outcome ≡ 0 → result ≡ 4 }
+{
+    if !live { return 3; }
+    if !matching { return 0; }
+    if !paused { return 0; }
+    if !frozen { return 2; }
+    if outcome == 0 { return 4; }
+    if outcome == 1 { return 1; }
+    if outcome == 2 { return 2; }
+    3
+}
+
+/// Unknown replies keep the pause. The driver must obtain "published" from
+/// durable storage and keep the disk frozen throughout this decision.
+pub fn authorize(mono: u64, boot: u64, epoch: u64, request: u64, reply_epoch: u64, reply_request: u64,
+                 paused: bool, frozen: bool, published: bool, outcome: u8) -> u8
+    ensures { result ≡ 1 → (0 < mono) × (0 < boot) }
+    ensures { result ≡ 1 → (epoch ≡ reply_epoch) × (request ≡ reply_request) }
+    ensures { result ≡ 1 → (paused ≡ true) × (frozen ≡ true) × (published ≡ true) × (outcome ≡ 1) }
+    ensures { mono ≡ 0 → result ≡ 3 }
+    ensures { boot ≡ 0 → result ≡ 3 }
+    ensures { 0 < mono → 0 < boot → epoch ≡ reply_epoch → request ≡ reply_request → paused ≡ true → frozen ≡ true → published ≡ true → outcome ≡ 1 → result ≡ 1 }
+{
+    let live = mono > 0 && boot > 0;
+    let matching = current(epoch, request, reply_epoch, reply_request);
+    if live && outcome == 1 && !published { return 0; }
+    decide(live, matching, paused, frozen, outcome)
+}
