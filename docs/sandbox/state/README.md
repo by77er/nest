@@ -1,5 +1,7 @@
 # Sandbox state
 
+**Planned eviction:** suspension requires a readable current disk, including after a lost reply. A missing disk fails the scan. Reliable guest quiescence and memory pressure handling remain [open](../../verification/pressure/).
+
 ## Generations
 
 A sandbox's state is a chain of immutable generations. Each generation is a manifest of content-addressed chunks.
@@ -66,7 +68,7 @@ If these drifted apart, GC could delete exactly what a resume would load. It com
 
 A memory snapshot is valid **only when it belongs to the head generation**. Restoring older memory over a newer disk corrupts the filesystem.
 - **Head is a checkpoint:** do a memory restore (the fast path) on a host that loads its [restore ABI](memory/#restore-abi).
-- **Head is disk-only** (after a crash): cold-boot with the newest disk and run `--resume`. Running processes are lost; at most 60 s of file changes are lost.
+- **Head is disk-only** (after a crash): cold-boot with the newest disk and run `--resume`. Running processes and changes after the last committed cut can be lost. The 60 s timer is still a design target.
 - **Head is a checkpoint no host can load** (its ABI is gone, or its memory restore failed): cold-boot the same generation's disk. Files are intact; process state is lost.
 - **Rollback notice** (designed, not built): each generation records the session position it covers (`session`). After a disk-only restore, the agent's recovery context says the workspace went back to that point, which tool calls after it may be undone, and whether process state was lost, so the model checks (e.g. `git status`) instead of trusting its transcript.
 
