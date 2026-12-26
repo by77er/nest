@@ -2,6 +2,8 @@
 
 A sandbox's disk is a raw sparse file (`disk.img`, a copy of `nest-base` or a restored generation) attached to Firecracker as its root drive. A commit turns it into a manifest of 4 MiB content-addressed chunks (BLAKE3; all-zero chunks are `null` and never stored) ([object store](../object-store/)).
 
+Fresh guests clone the immutable image with `FICLONE` before growing their own filesystem. Unsupported clones (including cross-device copies) use a new, exclusive file and a byte copy. Other errors fail creation. A restored generation still comes from its manifest. Plan for each writable disk to diverge completely.
+
 **Decided (2026-11-02, revised 2026-11-03): a commit's cost follows what changed, not the disk's size, and the VM never waits for an upload or the control plane; it pauses only for a reflink clone (M2).** Reading a 32 GiB disk whole, allocated but unchanged data included, from the gp3 root volume at its 125 MiB/s baseline paused its VM for 33–39 s per turn-end checkpoint in production ([gp3](https://docs.aws.amazon.com/ebs/latest/userguide/general-purpose.html); the allocated size is inferred, not recorded). It ships in three milestones, each measured before the next.
 
 ## M1: pause only to read, and never read an unchanged disk

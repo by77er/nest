@@ -369,6 +369,20 @@ pub fn restore_file(store: &dyn ObjectStore, manifest_hash: &ManifestHash, dest:
     Ok(manifest)
 }
 
+/// Seed a fresh writable root from an immutable image. Checkpoint cuts still require a
+/// real reflink. Only creation may pay for a full copy on a non-reflink filesystem.
+pub fn seed_disk(src: &Path, dst: &Path) -> io::Result<()> {
+    match reflink(src, dst) {
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            let mut from = File::open(src)?;
+            let mut to = OpenOptions::new().write(true).create_new(true).open(dst)?;
+            io::copy(&mut from, &mut to)?;
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 /// Cut `src` into a new file `dst` with a reflink (`FICLONE`): `dst` shares every block `src` has
 /// now, and later writes to `src` copy-on-write. The clone takes `src`'s inode lock, so it is atomic
 /// against writes, and flushes `src`'s dirty pages first (`fs/remap_range.c`); its cost grows with
@@ -677,6 +691,23 @@ pub fn create_sparse(path: &Path, bytes: u64) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn seeded_disks_are_independent_and_never_replace_a_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("image");
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::write(&base, b"original").unwrap();
+        seed_disk(&base, &a).unwrap();
+        seed_disk(&base, &b).unwrap();
+        assert_eq!(fs::read(&a).unwrap(), b"original");
+        File::options().write(true).open(&a).unwrap().write_all_at(b"X", 0).unwrap();
+        assert_eq!(seed_disk(&base, &a).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&a).unwrap(), b"Xriginal");
+        assert_eq!(fs::read(&b).unwrap(), b"original");
+        assert_eq!(fs::read(&base).unwrap(), b"original");
+    }
+
     #[test]
     fn extent_count_counts_a_files_extent_records() {
         let dir = tempfile::tempdir().unwrap();

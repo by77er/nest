@@ -1771,7 +1771,7 @@ impl Inner {
                     storage::restore_file(store.as_ref(), &m, &disk).context("restore disk generation")?;
                 }
                 (None, Some(img)) if img.exists() => {
-                    std::fs::copy(&img, &disk).with_context(|| format!("copy base image {}", img.display()))?;
+                    storage::seed_disk(&img, &disk).with_context(|| format!("copy base image {}", img.display()))?;
                     let f = std::fs::OpenOptions::new().write(true).open(&disk)?;
                     if f.metadata()?.len() < disk_gib << 30 {
                         f.set_len(disk_gib << 30)?;
