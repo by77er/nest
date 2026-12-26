@@ -2811,7 +2811,9 @@ impl Inner {
     /// disk, or a salvage of a disk that equals its head.
     async fn scan(self: &Arc<Self>, s: &mut Sbx, reason: CommitReason, mem: Option<PathBuf>, stable: bool) -> Result<Option<Prepared>, ErrorBody> {
         let disk = s.disk_path();
-        if !disk.exists() {
+        // A successful suspend can stop the last VM. Always open its disk below, even
+        // after a replay adopted an earlier head. A missing path must roll back.
+        if reason != CommitReason::Suspend && !disk.exists() {
             return Ok(None);
         }
         // The memo is trusted only where a pause or stop really stops every write to the file.

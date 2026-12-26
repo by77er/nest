@@ -4182,3 +4182,57 @@ async fn real_xfs_shadow_cuts_under_a_concurrent_writer() {
     })
     .await;
 }
+
+/// A lost answer may be replayed after the failed suspend resumed the guest. The replay
+/// resolves the old parent, but only a commit covering the new writes can authorize stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suspend_after_lost_reply_restores_the_post_rollback_write() {
+    let h = start_host_opts(None, 1000).await;
+    h.fleet.commands.send(vec![create("cmd_create", "sbx_1")]).unwrap();
+    assert!(is_ok(&h.fleet.result("cmd_create").await));
+    let disk = disk_path(h.dir.path(), "sbx_1", 1);
+    guest_write(&disk, 4096, b"before");
+    h.fleet.lose_commit_answers.store(1, Ordering::SeqCst);
+    h.fleet.commands.send(vec![suspend_cmd("cmd_first", "sbx_1", SuspendMode::DiskOnly)]).unwrap();
+    assert!(!is_ok(&h.fleet.result("cmd_first").await));
+    assert_eq!(h.vm.live.load(Ordering::SeqCst), 1);
+    let first = disk_manifests(&h.fleet, "sbx_1")[0].clone();
+    guest_write(&disk, 4096, b"second");
+    h.fleet.commands.send(vec![suspend_cmd("cmd_again", "sbx_1", SuspendMode::DiskOnly)]).unwrap();
+    assert!(is_ok(&h.fleet.result("cmd_again").await));
+    assert_eq!(h.vm.live.load(Ordering::SeqCst), 0);
+    let manifests = disk_manifests(&h.fleet, "sbx_1");
+    assert_eq!(manifests[1], first, "replay first resolves the old outcome");
+    let last = manifests.last().unwrap();
+    assert_ne!(*last, first, "the replay alone cannot cover a newer write");
+    let store = LocalFsStore::new(h.dir.path().join("state/store/test-cell")).unwrap();
+    let restored = h.dir.path().join("restored.img");
+    nestd::storage::restore_file(&store, last, &restored).unwrap();
+    let mut bytes = [0; 6];
+    let file = std::fs::File::open(restored).unwrap();
+    std::os::unix::fs::FileExt::read_exact_at(&file, &mut bytes, 4096).unwrap();
+    assert_eq!(&bytes, b"second");
+}
+
+/// A missing disk must not turn a suspend into a successful no-op, even with a prior head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suspend_requires_a_readable_current_disk() {
+    let h = start_host().await;
+    h.fleet.commands.send(vec![create("cmd_create", "sbx_1")]).unwrap();
+    assert!(is_ok(&h.fleet.result("cmd_create").await));
+    checkpoint(&h.fleet, "cmd_old", "sbx_1", 1).await;
+    let disk = disk_path(h.dir.path(), "sbx_1", 1);
+    guest_write(&disk, 4096, b"newer");
+    let hidden = disk.with_extension("hidden");
+    std::fs::rename(&disk, &hidden).unwrap();
+    h.fleet.commands.send(vec![suspend_cmd("cmd_missing", "sbx_1", SuspendMode::DiskOnly)]).unwrap();
+    let result = h.fleet.result("cmd_missing").await;
+    std::fs::rename(&hidden, &disk).unwrap();
+    assert!(!is_ok(&result), "stopped without committing the newer disk: {result:?}");
+    assert_eq!(h.vm.live.load(Ordering::SeqCst), 1);
+    assert_eq!(last_state(&h.fleet, "sbx_1"), Some(SandboxState::Running));
+    h.fleet.commands.send(vec![suspend_cmd("cmd_retry", "sbx_1", SuspendMode::DiskOnly)]).unwrap();
+    assert!(is_ok(&h.fleet.result("cmd_retry").await));
+    let m = disk_manifests(&h.fleet, "sbx_1");
+    assert!(first_chunk_of(&h, m.last().unwrap())[4096..].starts_with(b"newer"));
+}
